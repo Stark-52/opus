@@ -93,7 +93,7 @@ enum SecretsInstaller {
                 settingsURL: settingsURL,
                 backupURL: backupURL,
                 binaryPath: installedBinaryPath,
-                timeoutSeconds: HookSettingsWriter.timeoutSeconds
+                timeoutSeconds: HookSettingsWriter.secretsTimeoutSeconds
             )
             if changed {
                 NSLog("Opus: secrets hooks registered in ~/.claude/settings.json")

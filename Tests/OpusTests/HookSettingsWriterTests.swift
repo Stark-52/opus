@@ -65,7 +65,7 @@ final class HookSettingsWriterTests: XCTestCase {
         let command = try XCTUnwrap(hook["command"] as? String)
         XCTAssertEqual(command, "'\(binaryPath)' event UserPromptSubmit")
         XCTAssertEqual(hook["type"] as? String, "command")
-        XCTAssertEqual(hook["timeout"] as? Int, 3)
+        XCTAssertEqual(hook["timeout"] as? Int, 10)
     }
 
     func testEachEventCommandNamesItself() throws {

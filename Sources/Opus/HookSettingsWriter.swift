@@ -36,11 +36,18 @@ enum HookSettingsWriter {
     ]
 
     /// Hook timeout in seconds. Generous enough that a briefly slow Opus
-    /// (app launching, disk contention) never trips it under normal use,
-    /// short enough that a genuinely hung/absent Opus can't stall claude —
-    /// opus-attach itself is expected to return in well under a second
-    /// regardless (connect-or-fail, no retries, no blocking waits).
-    static let timeoutSeconds = 3
+    /// (app launching, disk contention, a PreToolUse event carrying a large
+    /// file write) never trips it, short enough that a genuinely hung/absent
+    /// Opus can't stall claude for long. opus-attach itself is expected to
+    /// return in well under a second (connect-or-fail, no retries, no
+    /// blocking waits); 3 s proved too tight under heavy machine load, where
+    /// a timed-out PreToolUse hook kept the tool call from running.
+    static let timeoutSeconds = 10
+
+    /// Timeout for the opus-secrets hooks merged into ~/.claude/settings.json,
+    /// kept apart from the event hooks above so their budget is decided on
+    /// its own.
+    static let secretsTimeoutSeconds = 3
 
     /// Resolved path to the opus-attach binary the generated hooks invoke:
     /// prefer the binary bundled alongside Opus.app itself (the production
