@@ -218,6 +218,11 @@ class ConversationView: NSView {
         question.isSelectable = true
         question.font = .systemFont(ofSize: 14)
         question.textColor = OpusTheme.cream
+        if turn.notice {
+            bubble.layer?.backgroundColor = NSColor.clear.cgColor
+            question.font = .systemFont(ofSize: 12)
+            question.textColor = OpusTheme.cream(0.5)
+        }
         question.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let lane = NSView()
         lane.addSubview(bubble)

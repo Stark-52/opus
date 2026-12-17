@@ -22,6 +22,7 @@
 // listening.
 
 import Foundation
+import OpusBridgeKit
 import OpusArtifactsKit
 
 enum PaneActivity: Equatable {
@@ -287,7 +288,7 @@ final class ClaudeStateStore {
               let ownerPid = ProcessAncestry.owner(
                 of: event.relayPid,
                 among: Set(pidToToken.keys),
-                parentOf: ProcessParentLookup.parent(of:)),
+                parentOf: Self.parentLookup(relay: event.relayPid, ancestors: event.relayAncestors)),
               let token = pidToToken[ownerPid]
         else { return }
 
@@ -297,6 +298,15 @@ final class ClaudeStateStore {
         guard paneSessionIds[token] != event.sessionId else { return }
         paneSessionIds[token] = event.sessionId
         NotificationCenter.default.post(name: .opusPaneActivityChanged, object: nil)
+    }
+
+    /// The chain the relay reported, then the live process table for anything
+    /// beyond it.
+    static func parentLookup(relay: Int32, ancestors: [Int32],
+                             live: @escaping (Int32) -> Int32? = ProcessParentLookup.parent(of:)) -> (Int32) -> Int32? {
+        var reported: [Int32: Int32] = [:]
+        for (child, parent) in zip([relay] + ancestors, ancestors) { reported[child] = parent }
+        return { reported[$0] ?? live($0) }
     }
 
     @objc private func claudeEventReceived(_ note: Notification) {

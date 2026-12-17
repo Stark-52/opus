@@ -69,8 +69,13 @@ func runEventSubcommand() {
     // contract is that it forwards the payload verbatim, and a round trip
     // through JSONSerialization would silently reorder keys and could drop
     // anything Foundation cannot represent.
+    //
+    // The chain of parents rides along too. This process exits as soon as
+    // the payload is written, usually before Opus gets to walk up from it,
+    // and a gone pid has no parent to look up.
     if let brace = compacted.firstIndex(of: 0x7B) {   // '{'
-        let field = Data("\"opus_pid\":\(getpid()),".utf8)
+        let chain = ProcessParentLookup.ancestors(of: getpid()).map(String.init).joined(separator: ",")
+        let field = Data("\"opus_pid\":\(getpid()),\"opus_ancestors\":[\(chain)],".utf8)
         compacted.insert(contentsOf: field, at: compacted.index(after: brace))
     }
 

@@ -51,6 +51,8 @@ struct OpusClaudeEvent: Equatable {
     /// the only thing in the payload that identifies WHICH pane fired it.
     /// 0 when absent, which is what an older opus-attach on PATH sends.
     let relayPid: Int32
+    /// The relay's parents as it saw them, nearest first.
+    let relayAncestors: [Int32]
     let kind: Kind
     let lastAssistantMessage: String?
 
@@ -62,11 +64,13 @@ struct OpusClaudeEvent: Equatable {
          cwd: String,
          transcriptPath: String = "",
          relayPid: Int32 = 0,
+         relayAncestors: [Int32] = [],
          kind: Kind, lastAssistantMessage: String? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.transcriptPath = transcriptPath
         self.relayPid = relayPid
+        self.relayAncestors = relayAncestors
         self.kind = kind
         self.lastAssistantMessage = lastAssistantMessage
     }
@@ -116,6 +120,7 @@ struct OpusClaudeEvent: Equatable {
         // Tolerates the field being absent (an opus-attach from before this
         // change, still on PATH) and being any numeric shape JSON chose.
         let relayPid = (obj["opus_pid"] as? NSNumber)?.int32Value ?? 0
+        let relayAncestors = (obj["opus_ancestors"] as? [NSNumber])?.map(\.int32Value) ?? []
 
         let kind: Kind
         switch eventName {
@@ -140,7 +145,7 @@ struct OpusClaudeEvent: Equatable {
 
         return OpusClaudeEvent(
             sessionId: sessionId, cwd: cwd,
-            transcriptPath: transcriptPath, relayPid: relayPid, kind: kind,
+            transcriptPath: transcriptPath, relayPid: relayPid, relayAncestors: relayAncestors, kind: kind,
             lastAssistantMessage: obj["last_assistant_message"].map { $0 as? String ?? "" })
     }
 }

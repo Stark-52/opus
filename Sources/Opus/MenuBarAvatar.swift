@@ -109,6 +109,12 @@ final class MenuBarAvatar {
         NotificationCenter.default.addObserver(forName: .opusAvatarMotionChanged, object: nil, queue: .main) { [weak self] _ in
             self?.motionChanged()
         }
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.render()
+                self?.updateTimer()
+            }
+        }
     }
 
     private func motionChanged() {
@@ -242,13 +248,25 @@ final class MenuBarAvatar {
         DockAvatar.shared.follow()
     }
 
+    /// Every new image makes AppKit redraw the item once per menu bar, which
+    /// took about 40% of the main thread at 12 frames a second. With Opus in
+    /// front the tab strip already shows the state, so only a short
+    /// celebration moves there.
+    static func animates(visible: Bool, celebrating: Bool, animatedState: Bool, inFront: Bool) -> Bool {
+        visible && (celebrating || (animatedState && !inFront))
+    }
+
+    static let framesPerSecond: Double = 6
+
     private func updateTimer() {
-        let moving = item?.isVisible == true && (celebrationStart != nil || ClaudeAvatar.isAnimated(activity, reduceMotion: reduceMotion))
+        let moving = Self.animates(visible: item?.isVisible == true, celebrating: celebrationStart != nil,
+                                   animatedState: ClaudeAvatar.isAnimated(activity, reduceMotion: reduceMotion),
+                                   inFront: NSApp?.isActive == true)
         guard moving != (timer != nil) else { return }
         timer?.invalidate()
         timer = nil
         guard moving else { return }
-        let timer = Timer(timeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / Self.framesPerSecond, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.refresh()
             // Cmd-drag can hide the item behind our back: stop drawing for nobody.

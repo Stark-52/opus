@@ -375,3 +375,18 @@ final class MenuBarTabsMenuTests: XCTestCase {
         XCTAssertEqual(MenuBarAvatar.menuLine(title: "", state: nil), "Claude")
     }
 }
+
+final class MenuBarAnimationTests: XCTestCase {
+    func testTheMenuBarStaysStillWhileOpusIsInFront() {
+        XCTAssertFalse(MenuBarAvatar.animates(visible: true, celebrating: false, animatedState: true, inFront: true))
+        XCTAssertTrue(MenuBarAvatar.animates(visible: true, celebrating: false, animatedState: true, inFront: false))
+    }
+
+    func testACelebrationPlaysEvenInFront() {
+        XCTAssertTrue(MenuBarAvatar.animates(visible: true, celebrating: true, animatedState: false, inFront: true))
+    }
+
+    func testAHiddenItemNeverDraws() {
+        XCTAssertFalse(MenuBarAvatar.animates(visible: false, celebrating: true, animatedState: true, inFront: false))
+    }
+}

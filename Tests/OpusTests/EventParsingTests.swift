@@ -1,5 +1,7 @@
 import XCTest
 @testable import Opus
+import OpusArtifactsKit
+import OpusBridgeKit
 
 /// OpusClaudeEvent.parse is the pure core of the hook event bus: it never
 /// touches disk or a socket, so every payload shape from the verified hooks
@@ -228,5 +230,32 @@ final class EventParsingTests: XCTestCase {
         let event = OpusClaudeEvent.parse(line: line)
         XCTAssertEqual(event?.transcriptPath, "")
         XCTAssertEqual(event?.relayPid, 0)
+    }
+
+    func testRelayAncestorsAreParsedNearestFirst() {
+        let line = Data(#"{"hook_event_name":"SessionStart","session_id":"s","cwd":"/c","opus_pid":900,"opus_ancestors":[800,700]}"#.utf8)
+        XCTAssertEqual(OpusClaudeEvent.parse(line: line)?.relayAncestors, [800, 700])
+        XCTAssertEqual(OpusClaudeEvent.parse(line: Data(#"{"hook_event_name":"Stop","session_id":"s","cwd":"/c"}"#.utf8))?.relayAncestors, [])
+    }
+
+    func testAnExitedRelayIsStillTracedThroughTheChainItReported() {
+        // By the time Opus reads the event the relay and the shell that ran it
+        // have usually exited, so the live table knows none of them.
+        let parentOf = ClaudeStateStore.parentLookup(relay: 900, ancestors: [800, 700, 600], live: { _ in nil })
+        XCTAssertEqual(ProcessAncestry.owner(of: 900, among: [700, 42], parentOf: parentOf), 700)
+        XCTAssertNil(ProcessAncestry.owner(of: 900, among: [42], parentOf: parentOf))
+    }
+
+    func testTheLiveTableTakesOverPastTheReportedChain() {
+        let parentOf = ClaudeStateStore.parentLookup(relay: 900, ancestors: [800], live: { $0 == 800 ? 700 : nil })
+        XCTAssertEqual(ProcessAncestry.owner(of: 900, among: [700], parentOf: parentOf), 700)
+    }
+}
+
+final class ProcessParentLookupTests: XCTestCase {
+    func testAncestorsStartAtTheParent() {
+        let chain = ProcessParentLookup.ancestors(of: getpid())
+        XCTAssertEqual(chain.first, getppid())
+        XCTAssertFalse(chain.contains(1))
     }
 }

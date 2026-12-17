@@ -8,6 +8,7 @@ struct ReadingTurn {
     let id: UInt64
     var prompt: String
     var directory: String
+    var notice = false
     var actions = 0
     var answer: ReplyPresentation?
     var revision = UUID()
@@ -43,6 +44,7 @@ struct ReadingHistory {
         let position: UInt64
         let row: Object
         let prompt: String?
+        let notice: Bool
         let starts: Bool
 
         init?(_ bytes: Data, at position: UInt64, codex: Bool) {
@@ -60,15 +62,43 @@ struct ReadingHistory {
                 } else if type != "session_meta" && type != "turn_context" { return nil }
                 starts = type == "event_msg" && payload["type"] as? String == "task_started"
                 prompt = nil
+                notice = false
             } else {
                 guard type == "assistant" || type == "user", row["isSidechain"] as? Bool != true, row["isMeta"] as? Bool != true,
                       let message = row["message"] as? Object else { return nil }
                 let content = message["content"]
                 let blocks = content as? [Object] ?? []
-                starts = type == "user" && !blocks.contains { $0["type"] as? String == "tool_result" }
-                prompt = starts ? (content as? String ?? blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")) : nil
+                let typed = type == "user" && !blocks.contains { $0["type"] as? String == "tool_result" }
+                let text = content as? String ?? blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                let shown = typed ? ReadingHistory.shownPrompt(text, compacted: row["isCompactSummary"] as? Bool == true) : nil
+                starts = shown != nil
+                prompt = shown?.text
+                notice = shown?.notice ?? false
             }
         }
+    }
+
+    /// What the person sees of a user record that opens a turn. Claude Code
+    /// also writes background task reports, compaction summaries and the
+    /// output of `!` commands as user records; only some of them open a turn.
+    static func shownPrompt(_ text: String, compacted: Bool) -> (text: String, notice: Bool)? {
+        if compacted { return ("Conversation résumée", true) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("<") else { return (text, false) }
+        func inner(_ tag: String) -> String? {
+            guard let open = trimmed.range(of: "<\(tag)>"), let close = trimmed.range(of: "</\(tag)>"),
+                  open.upperBound <= close.lowerBound else { return nil }
+            return String(trimmed[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if trimmed.hasPrefix("<task-notification>") { return ("Tâche de fond terminée", true) }
+        if trimmed.hasPrefix("<command-name>"), let name = inner("command-name") {
+            let args = inner("command-args").map { $0.isEmpty ? "" : " " + $0 } ?? ""
+            return (name + args, false)
+        }
+        if trimmed.hasPrefix("<bash-input>"), let command = inner("bash-input") { return ("! " + command, false) }
+        if trimmed.hasPrefix("<bash-stdout>") || trimmed.hasPrefix("<bash-stderr>")
+            || trimmed.hasPrefix("<local-command-stdout>") || trimmed.hasPrefix("<local-command-stderr>") { return nil }
+        return (text, false)
     }
 
     // Stop exactly at a prompt so a tool result spanning a page boundary
@@ -172,7 +202,9 @@ struct ReadingHistory {
             userEvents = false
             activity = nil
             let prompt = SecretRedactor.redactCredentialPatterns(record.prompt ?? "")
-            turns.append(ReadingTurn(id: record.position, prompt: prompt, directory: row["cwd"] as? String ?? directory))
+            var turn = ReadingTurn(id: record.position, prompt: prompt, directory: row["cwd"] as? String ?? directory)
+            turn.notice = record.notice
+            turns.append(turn)
         }
         if codex {
             let previousTurn = rollout.turn

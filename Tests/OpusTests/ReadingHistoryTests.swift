@@ -229,3 +229,28 @@ final class ReadingViewTests: XCTestCase {
         XCTAssertFalse(ReadingMode.isCommand("/tmp/document.pdf"))
     }
 }
+
+final class ReadingPromptTests: XCTestCase {
+    func testWhatAPersonTypedIsShownAsIs() {
+        XCTAssertEqual(ReadingHistory.shownPrompt("Vérifie le fondu", compacted: false)?.text, "Vérifie le fondu")
+        XCTAssertEqual(ReadingHistory.shownPrompt("Vérifie le fondu", compacted: false)?.notice, false)
+    }
+
+    func testBackgroundReportsAndSummariesAreNotices() {
+        let report = ReadingHistory.shownPrompt("<task-notification>\n<task-id>x</task-id>\n</task-notification>", compacted: false)
+        XCTAssertEqual(report?.notice, true)
+        XCTAssertEqual(report?.text, "Tâche de fond terminée")
+        XCTAssertEqual(ReadingHistory.shownPrompt("This session is being continued…", compacted: true)?.notice, true)
+    }
+
+    func testCommandsShowWhatWasTyped() {
+        let slash = "<command-name>/resume</command-name>\n<command-message>resume</command-message>\n<command-args>abc</command-args>"
+        XCTAssertEqual(ReadingHistory.shownPrompt(slash, compacted: false)?.text, "/resume abc")
+        XCTAssertEqual(ReadingHistory.shownPrompt("<bash-input>ls</bash-input>", compacted: false)?.text, "! ls")
+    }
+
+    func testCommandOutputOpensNoTurn() {
+        XCTAssertNil(ReadingHistory.shownPrompt("<bash-stdout>ok</bash-stdout><bash-stderr></bash-stderr>", compacted: false))
+        XCTAssertNil(ReadingHistory.shownPrompt("<local-command-stdout>done</local-command-stdout>", compacted: false))
+    }
+}
