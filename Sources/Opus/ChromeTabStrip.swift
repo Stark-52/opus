@@ -318,6 +318,27 @@ final class ChromeTabStrip: NSView {
         animationTimer = timer
     }
 
+    // Strokes, not text: laying out ">_" through CoreText aborted the whole app
+    // (nil font inside -[NSAttributedString size]) while the tab strip redrew.
+    static func drawCodexMark(in box: NSRect) {
+        NSColor.systemMint.setStroke()
+        let unit = box.height / 12
+        let chevron = NSBezierPath()
+        chevron.lineWidth = 1.8 * unit
+        chevron.lineCapStyle = .round
+        chevron.lineJoinStyle = .round
+        chevron.move(to: NSPoint(x: box.minX + 1.5 * unit, y: box.minY + 9.5 * unit))
+        chevron.line(to: NSPoint(x: box.minX + 5.5 * unit, y: box.minY + 6.5 * unit))
+        chevron.line(to: NSPoint(x: box.minX + 1.5 * unit, y: box.minY + 3.5 * unit))
+        chevron.stroke()
+        let underscore = NSBezierPath()
+        underscore.lineWidth = 1.8 * unit
+        underscore.lineCapStyle = .round
+        underscore.move(to: NSPoint(x: box.minX + 7 * unit, y: box.minY + 3 * unit))
+        underscore.line(to: NSPoint(x: box.maxX - 1 * unit, y: box.minY + 3 * unit))
+        underscore.stroke()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let (tabs, plus) = layoutRects()
         NSGraphicsContext.saveGraphicsState()
@@ -330,11 +351,8 @@ final class ChromeTabStrip: NSView {
             }
             var textX = rect.minX + 8
             if codexTabs[safe: index] == true {
-                let mark = NSAttributedString(string: ">_", attributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
-                    .foregroundColor: NSColor.systemMint
-                ])
-                mark.draw(at: NSPoint(x: textX, y: rect.midY - mark.size().height / 2))
+                let size = ClaudeAvatar.tabSize
+                Self.drawCodexMark(in: NSRect(x: textX, y: rect.midY - size / 2, width: size, height: size))
             } else if index < states.count, states[index] == .idle {
                 // Resting: a pale, still, sleeping Claude keeps the titles in line;
                 // a boop wakes it up for a spin.
