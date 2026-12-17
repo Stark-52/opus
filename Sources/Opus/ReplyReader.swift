@@ -30,7 +30,8 @@ enum ReplyReader {
         return nil
     }
 
-    static func lastReply(fromTranscriptTail data: Data, directory: (String) -> Void = { _ in }) -> String? {
+    static func lastReply(fromTranscriptTail data: Data, currentTurnOnly: Bool = false,
+                          directory: (String) -> Void = { _ in }) -> String? {
         var previous: String?
         var previousDirectory: String?
         var cwd: String?
@@ -67,6 +68,7 @@ enum ReplyReader {
                 continue
             }
         }
+        if currentTurnOnly && sinceLastTool.isEmpty { return nil }
         if let path = sinceLastTool.isEmpty ? previousDirectory : cwd, path.hasPrefix("/") { directory(path) }
         return Self.reply(sinceLastTool) ?? previous
     }

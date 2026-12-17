@@ -15,6 +15,9 @@ struct CodexRollout {
     var awaitingStart: Bool { state == .working && turn == nil }
     private(set) var turn: String?
     private(set) var firstEnd: State?
+    // The bridge needs the first ending in a poll, the drawer needs the last
+    // completion even when the next prompt has already started.
+    private(set) var completion: (turn: String, text: String)?
     private(set) var starts = 0
     private var resumedAt: Date?
 
@@ -56,6 +59,7 @@ struct CodexRollout {
         guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= offset,
               inode == nil || inode == info.st_ino else { throw CocoaError(.fileReadCorruptFile) }
         firstEnd = nil
+        completion = nil
         // Resume can reopen a transcript hundreds of megabytes long.
         if inode == nil, resumedAt != nil, info.st_size > 1024 * 1024 {
             offset = UInt64(info.st_size) - 1024 * 1024
@@ -129,6 +133,7 @@ struct CodexRollout {
                 latestReply = final
                 replyDirectory = cwd
             }
+            completion = (turn, final)
             state = .done(final)
             if firstEnd == nil { firstEnd = state }
             self.turn = nil

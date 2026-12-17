@@ -109,7 +109,7 @@ final class EventParsingTests: XCTestCase {
         XCTAssertEqual(event, OpusClaudeEvent(
             sessionId: "sess-abc123",
             cwd: "/Users/dev/Documents/GitHub/opus",
-            kind: .turnEnded
+            kind: .turnEnded, lastAssistantMessage: "Here's the result..."
         ))
     }
 

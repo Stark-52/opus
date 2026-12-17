@@ -52,6 +52,7 @@ struct OpusClaudeEvent: Equatable {
     /// 0 when absent, which is what an older opus-attach on PATH sends.
     let relayPid: Int32
     let kind: Kind
+    let lastAssistantMessage: String?
 
     /// Explicit rather than memberwise so the two fields added for pane
     /// attribution default to "absent". Every existing call site predates
@@ -61,12 +62,13 @@ struct OpusClaudeEvent: Equatable {
          cwd: String,
          transcriptPath: String = "",
          relayPid: Int32 = 0,
-         kind: Kind) {
+         kind: Kind, lastAssistantMessage: String? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.transcriptPath = transcriptPath
         self.relayPid = relayPid
         self.kind = kind
+        self.lastAssistantMessage = lastAssistantMessage
     }
 
     enum Kind: Equatable {
@@ -138,7 +140,8 @@ struct OpusClaudeEvent: Equatable {
 
         return OpusClaudeEvent(
             sessionId: sessionId, cwd: cwd,
-            transcriptPath: transcriptPath, relayPid: relayPid, kind: kind)
+            transcriptPath: transcriptPath, relayPid: relayPid, kind: kind,
+            lastAssistantMessage: obj["last_assistant_message"].map { $0 as? String ?? "" })
     }
 }
 

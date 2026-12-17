@@ -368,8 +368,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             onChange: { [weak self] occupant in
                 guard let self else { return }
                 self.buttonBar.activeDrawer = occupant
+                self.activePane?.mediaReplies.dismiss()
                 if occupant == .reply {
-                    self.refreshReplyDrawer()
+                    if !self.openingPreparedReply { self.refreshReplyDrawer() }
                     self.startReplyDrawerTimer()
                 } else {
                     self.stopReplyDrawerTimer()
@@ -744,10 +745,54 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func codexRolloutChanged(_ monitor: CodexBridge) {
+        if monitor.rollout.completion != nil, OpusPreferences.shared.autoShowMediaReplies,
+           let pane = tabPanes.joined().first(where: { $0.wrapper?.codexMonitor === monitor }),
+           let wrapper = pane.wrapper {
+            pane.mediaReplies.observe(monitor.rollout, session: wrapper.sessionId, directory: pane.launchDirectory)
+            offerMediaReply(in: pane)
+        }
         guard tabPanes.indices.contains(activeTabIndex),
               tabPanes[activeTabIndex].contains(where: { $0.wrapper?.codexMonitor === monitor }) else { return }
         if activePane?.wrapper?.codexMonitor === monitor { refreshReplyDrawer() }
         refreshArtifacts()
+    }
+
+    private var openingPreparedReply = false
+
+    private var dockFree: Bool {
+        guard let drawerDock else { return false }
+        return drawerDock.occupant == .none && swipeTarget == nil
+    }
+
+    private func offerMediaReply(in pane: TabPane) {
+        guard let request = pane.mediaReplies.begin(enabled: OpusPreferences.shared.autoShowMediaReplies,
+                                                   active: pane === activePane, dockFree: dockFree) else { return }
+        let reported = request.text == nil
+            ? ClaudeStateStore.shared.transcriptPath(forPaneToken: ObjectIdentifier(pane.terminal)) : nil
+        DispatchQueue.global(qos: .utility).async { [weak self, weak pane] in
+            let presentation = request.presentation {
+                let path = request.transcriptPath.flatMap { $0.isEmpty ? nil : $0 } ?? reported
+                let url = path.map(URL.init(fileURLWithPath:))
+                    ?? Self.transcriptURL(sessionId: request.session, cwd: request.cwd)
+                return url.flatMap { Self.readTranscriptTail(url: $0, budget: ReplyReader.tailBudgetBytes) }
+            }
+            DispatchQueue.main.async {
+                guard let self, let pane else { return }
+                let session = pane.isCodex ? pane.wrapper?.sessionId : self.sessionId(for: pane)
+                guard pane.mediaReplies.finish(request, active: self.activePane === pane,
+                                               dockFree: self.dockFree, hasMedia: presentation != nil,
+                                               session: session, enabled: OpusPreferences.shared.autoShowMediaReplies),
+                      let presentation else { return }
+                self.replyDrawerGeneration += 1
+                self.replySession = session
+                self.replyCursor = pane.wrapper?.codexMonitor?.rollout ?? CodexRollout()
+                self.replyDrawer.isCodex = pane.isCodex
+                self.replyDrawer.show(presentation, newTurn: true)
+                self.openingPreparedReply = true
+                self.drawerDock?.show(.reply)
+                self.openingPreparedReply = false
+            }
+        }
     }
 
     // The bridge skips history on resume, but the drawer needs the last answer from that history.
@@ -1659,6 +1704,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// write fires this, so compare before assigning (SwiftTerm's font setter
     /// recalculates cell metrics and triggers a resize cascade).
     @objc private func preferencesDidChange() {
+        if !OpusPreferences.shared.autoShowMediaReplies {
+            for pane in tabPanes.joined() { pane.mediaReplies.dismiss() }
+        }
         let layout = OpusPreferences.shared.chromeLayout
         if layout != chromeLayout {
             applyChromeLayout(layout)
@@ -1914,6 +1962,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // the set changed and rebuilds from what is left.
         refreshReplyDrawer()
         refreshArtifacts()
+        if let activePane { offerMediaReply(in: activePane) }
     }
 
     func splitActivePane(vertical: Bool) {
@@ -2059,6 +2108,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // session would have kept the old id and offset. No-ops when the
         // drawer is closed.
         refreshArtifacts()
+        offerMediaReply(in: pane)
     }
 
     /// True when `text`, once whitespace-trimmed, is nothing but the "❯ "
@@ -2193,6 +2243,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             refreshTabBarStates()
             refreshReplyDrawer()
             refreshAttachments()
+            offerMediaReply(in: tabPanes[activeTabIndex][index])
         }
     }
 
@@ -2494,6 +2545,17 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // own .opusClaudeEvent observer (it owns the global registry) — this
         // container only needs to react to the RESULT, for notifications.
         notifyIfNeeded(for: event)
+
+        if OpusPreferences.shared.autoShowMediaReplies {
+            switch event.kind {
+            case .promptSubmitted, .sessionStarted, .turnEnded, .needsAttention:
+                for pane in tabPanes.joined() where sessionId(for: pane) == event.sessionId {
+                    pane.mediaReplies.observe(event, directory: pane.launchDirectory)
+                    offerMediaReply(in: pane)
+                }
+            default: break
+            }
+        }
 
         // The artifacts drawer is driven by these events rather than by a
         // clock. A tool finishing is the only moment new artifacts can

@@ -291,6 +291,7 @@ final class TabPane {
     var title: String = "Claude"
 
     let attachments: AttachmentDraft
+    var mediaReplies = MediaReplyAutoOpen()
     var isCodex: Bool { wrapper?.codex != nil }
     var acceptsAttachments: Bool { isCodex || (wrapper?.runsClaude ?? ClaudeBackend.shared.runsClaude) }
     var launchDirectory: String { wrapper?.launchDirectory ?? ClaudeBackend.shared.launchDirectory }

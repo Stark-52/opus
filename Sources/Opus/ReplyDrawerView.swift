@@ -25,8 +25,8 @@ final class ReplyDrawerView: NSView {
         set { show(ReplyPresentation(text: newValue)) }
     }
 
-    func show(_ next: ReplyPresentation) {
-        guard next.text != presentation.text || next.cwd != presentation.cwd else { return }
+    func show(_ next: ReplyPresentation, newTurn: Bool = false) {
+        guard newTurn || next.text != presentation.text || next.cwd != presentation.cwd else { return }
         stopMedia()
         presentation = next
         rebuild()

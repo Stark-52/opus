@@ -113,6 +113,7 @@ final class OpusPreferences {
         static let editorCommand          = "opus.editorCommand"
         // Context meter (Task 2, v1.4.2 follow-up)
         static let contextLimitTokens     = "opus.contextLimitTokens"
+        static let autoShowMediaReplies   = "opus.autoShowMediaReplies"
         static let replyDrawerWidth       = "opus.replyDrawerWidth"
         static let artifactsDrawerWidth   = "opus.artifactsDrawerWidth"
         // Send to Claude (v1.6 backlog, Task 2)
@@ -219,6 +220,11 @@ final class OpusPreferences {
     var notifyOnBell: Bool {
         get { defaults.object(forKey: K.notifyOnBell) == nil ? true : defaults.bool(forKey: K.notifyOnBell) }
         set { write(K.notifyOnBell, newValue) }
+    }
+
+    var autoShowMediaReplies: Bool {
+        get { defaults.object(forKey: K.autoShowMediaReplies) as? Bool ?? true }
+        set { write(K.autoShowMediaReplies, newValue) }
     }
 
     /// Pin the panel so it stays visible when it loses focus. Default OFF

@@ -24,6 +24,7 @@ final class SettingsWindowController: NSWindowController {
     private var loginItemCheckbox: NSButton?
     private var confirmRestartCheckbox: NSButton?
     private var notifyOnBellCheckbox: NSButton?
+    private var mediaRepliesCheckbox: NSButton?
     private var fontSizeField: NSTextField?
     private var fontSizeStepper: NSStepper?
     private var scrollbackLinesField: NSTextField?
@@ -33,7 +34,7 @@ final class SettingsWindowController: NSWindowController {
 
     private convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 460),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -201,6 +202,13 @@ final class SettingsWindowController: NSWindowController {
         notifyCheckbox.state = OpusPreferences.shared.notifyOnBell ? .on : .off
         self.notifyOnBellCheckbox = notifyCheckbox
 
+        let mediaCheckbox = NSButton(
+            checkboxWithTitle: "Open replies with media automatically",
+            target: self, action: #selector(onMediaRepliesToggled(_:))
+        )
+        mediaCheckbox.state = OpusPreferences.shared.autoShowMediaReplies ? .on : .off
+        self.mediaRepliesCheckbox = mediaCheckbox
+
         // — Send to Claude template (Cmd+Ctrl+S, v1.6 backlog Task 2) —
         let sendTemplateLabel = makeFieldLabel("Send to Claude template")
         let sendTemplateField = NSTextField(string: OpusPreferences.shared.sendToClaudeTemplate)
@@ -213,7 +221,7 @@ final class SettingsWindowController: NSWindowController {
 
         for v in [cmdLabel, cmdPopup, customField, skipCheckbox, skipHint, resumeCheckbox,
                   cwdLabel, cwdField, cwdPickBtn, confirmCheckbox, loginCheckbox, loginError,
-                  notifyCheckbox, sendTemplateLabel, sendTemplateField] {
+                  notifyCheckbox, mediaCheckbox, sendTemplateLabel, sendTemplateField] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -267,7 +275,11 @@ final class SettingsWindowController: NSWindowController {
             notifyCheckbox.leadingAnchor.constraint(equalTo: cmdPopup.leadingAnchor),
             notifyCheckbox.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -20),
 
-            sendTemplateLabel.topAnchor.constraint(equalTo: notifyCheckbox.bottomAnchor, constant: 24),
+            mediaCheckbox.topAnchor.constraint(equalTo: notifyCheckbox.bottomAnchor, constant: 10),
+            mediaCheckbox.leadingAnchor.constraint(equalTo: cmdPopup.leadingAnchor),
+            mediaCheckbox.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -20),
+
+            sendTemplateLabel.topAnchor.constraint(equalTo: mediaCheckbox.bottomAnchor, constant: 24),
             sendTemplateLabel.leadingAnchor.constraint(equalTo: cmdLabel.leadingAnchor),
             sendTemplateLabel.widthAnchor.constraint(equalToConstant: 180),
             sendTemplateField.centerYAnchor.constraint(equalTo: sendTemplateLabel.centerYAnchor),
@@ -594,6 +606,10 @@ final class SettingsWindowController: NSWindowController {
         OpusPreferences.shared.notifyOnBell = (sender.state == .on)
     }
 
+    @objc private func onMediaRepliesToggled(_ sender: NSButton) {
+        OpusPreferences.shared.autoShowMediaReplies = (sender.state == .on)
+    }
+
     @objc private func onSendToClaudeTemplateSubmitted(_ sender: NSTextField) {
         OpusPreferences.shared.sendToClaudeTemplate = sender.stringValue
     }
@@ -694,6 +710,7 @@ final class SettingsWindowController: NSWindowController {
         // The restart alert's "Don't ask again" can flip this behind our back.
         confirmRestartCheckbox?.state = OpusPreferences.shared.confirmRestart ? .on : .off
         notifyOnBellCheckbox?.state = OpusPreferences.shared.notifyOnBell ? .on : .off
+        mediaRepliesCheckbox?.state = OpusPreferences.shared.autoShowMediaReplies ? .on : .off
         sendToClaudeTemplateField?.stringValue = OpusPreferences.shared.sendToClaudeTemplate
         fontSizeField?.stringValue = String(Int(OpusPreferences.shared.fontSize))
         fontSizeStepper?.integerValue = Int(OpusPreferences.shared.fontSize)

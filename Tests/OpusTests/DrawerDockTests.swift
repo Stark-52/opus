@@ -11,6 +11,7 @@ import OpusArtifactsKit
 final class DrawerDockTests: XCTestCase {
     /// The terminal's place in the layout, counting the widths it is given.
     private final class TerminalArea: NSView {
+        override var acceptsFirstResponder: Bool { true }
         var widths: [CGFloat] = []
         override func setFrameSize(_ newSize: NSSize) {
             if newSize.width != frame.width { widths.append(newSize.width) }
@@ -83,6 +84,15 @@ final class DrawerDockTests: XCTestCase {
     private func settle() {
         finishSlide?()
         finishSlide = nil
+    }
+
+    func testShowingReplyKeepsTheTerminalResponderAndWindowVisibility() {
+        XCTAssertTrue(window.makeFirstResponder(terminal))
+        XCTAssertFalse(window.isVisible)
+        dock.show(.reply)
+        settle()
+        XCTAssertTrue(window.firstResponder === terminal)
+        XCTAssertFalse(window.isVisible)
     }
 
     func testTheCopyDrawerOpensFromTheLeft() {
