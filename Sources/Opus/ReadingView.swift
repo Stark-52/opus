@@ -269,7 +269,6 @@ class ConversationView: NSView {
 }
 
 final class ReadingView: ConversationView {
-    let mini = TerminalMiniature(frame: .zero)
     let prompt = ReadingPrompt(frame: .zero)
     private let footer = NSTextField(labelWithString: "")
     private let send = NSButton()
@@ -278,7 +277,6 @@ final class ReadingView: ConversationView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.105, alpha: 1).cgColor
         footer.font = .systemFont(ofSize: 12, weight: .medium)
         footer.textColor = OpusTheme.cyan
         footer.lineBreakMode = .byTruncatingTail
@@ -350,26 +348,18 @@ final class ReadingView: ConversationView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func install(in container: NSView, terminalArea: NSView, topBar: NSView, replyDrawer: ReplyDrawerView, wide: Bool) {
+    func install(in container: NSView, terminalArea: NSView, topBar: NSView) {
         // A shelf or window resize must not make a covered TUI reprint scrollback.
         terminalArea.autoresizesSubviews = false
+        // Transparent like the terminal, which stays laid out underneath at its size.
+        terminalArea.alphaValue = 0
         self.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(self, positioned: .above, relativeTo: terminalArea)
-        mini.translatesAutoresizingMaskIntoConstraints = false
-        replyDrawer.addSubview(mini)
-        let left = self.leadingAnchor.constraint(equalTo: wide ? replyDrawer.trailingAnchor : container.leadingAnchor)
-        left.priority = .init(495)
-        let minimum = self.widthAnchor.constraint(greaterThanOrEqualToConstant: 320)
-        minimum.priority = .init(499)
         NSLayoutConstraint.activate([
-            left, minimum, self.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor),
+            self.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             self.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             self.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            self.bottomAnchor.constraint(equalTo: terminalArea.bottomAnchor),
-            mini.leadingAnchor.constraint(equalTo: replyDrawer.leadingAnchor),
-            mini.trailingAnchor.constraint(equalTo: replyDrawer.trailingAnchor),
-            mini.topAnchor.constraint(equalTo: replyDrawer.topAnchor),
-            mini.bottomAnchor.constraint(equalTo: replyDrawer.bottomAnchor)
+            self.bottomAnchor.constraint(equalTo: terminalArea.bottomAnchor)
         ])
     }
 
@@ -385,91 +375,3 @@ final class ReadingView: ConversationView {
 
 }
 
-final class TerminalMiniature: NSView {
-    private let preview = NSImageView()
-    var onReturn: (() -> Void)?
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 1).cgColor
-        let title = NSTextField(labelWithString: "Terminal")
-        title.textColor = OpusTheme.cream
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        let hint = NSTextField(labelWithString: "Esc   ·   Retour au terminal")
-        hint.textColor = OpusTheme.cream(0.6)
-        hint.font = .systemFont(ofSize: 11)
-        title.setContentHuggingPriority(.required, for: .vertical)
-        hint.setContentHuggingPriority(.required, for: .vertical)
-        preview.setContentHuggingPriority(.defaultLow, for: .vertical)
-        preview.imageScaling = .scaleProportionallyDown
-        for view in [title, preview, hint] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        preview.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        NSLayoutConstraint.activate([
-            title.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            preview.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 12),
-            preview.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            preview.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            preview.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: -12),
-            hint.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            hint.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16)
-        ])
-        preview.imageAlignment = .alignTop
-        toolTip = "Retour au terminal (Esc)"
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
-    override func mouseDown(with event: NSEvent) { onReturn?() }
-
-    private var lastScreen: TerminalContentSnapshot?
-
-    func capture(_ screen: TerminalContentSnapshot) {
-        // A covered SwiftTerm view may have no backing image. Its live grid
-        // also follows the CLI when the viewport was left in scrollback.
-        guard screen != lastScreen else { return }
-        lastScreen = screen
-        let dimensions = screen.inputState.dimensions
-        guard dimensions.cols > 0, dimensions.rows > 0 else { return }
-        let font = NSFont.monospacedSystemFont(ofSize: 16, weight: .regular)
-        let step = ("M" as NSString).size(withAttributes: [.font: font]).width
-        let height: CGFloat = 20
-        let size = NSSize(width: step * CGFloat(dimensions.cols), height: height * CGFloat(dimensions.rows))
-        let image = NSImage(size: size)
-        image.lockFocus()
-        for (index, row) in screen.rows.enumerated() {
-            let y = size.height - height * CGFloat(index + 1)
-            var start = 0
-            while start < row.cells.count {
-                let attribute = row.cells[start].attribute
-                var end = start + 1
-                while end < row.cells.count && row.cells[end].attribute == attribute { end += 1 }
-                if !attribute.style.contains(.invisible) {
-                    let text = row.cells[start..<end].filter { $0.width > 0 }
-                        .map { $0.text.isEmpty || $0.text == "\0" ? " " : $0.text }.joined()
-                    let color: NSColor
-                    switch attribute.fg {
-                    case .trueColor(let r, let g, let b):
-                        color = NSColor(srgbRed: CGFloat(r)/255, green: CGFloat(g)/255, blue: CGFloat(b)/255, alpha: 1)
-                    case .ansi256(let code) where code < 16:
-                        let rgb = SwiftTerm.Color.paleColors[Int(code)]
-                        color = NSColor(srgbRed: CGFloat(rgb.red) / 65535, green: CGFloat(rgb.green) / 65535,
-                                        blue: CGFloat(rgb.blue) / 65535, alpha: 1)
-                    default: color = OpusTheme.cream
-                    }
-                    (text as NSString).draw(at: NSPoint(x: CGFloat(start) * step, y: y),
-                                            withAttributes: [.font: font, .foregroundColor: color])
-                }
-                start = end
-            }
-        }
-        image.unlockFocus()
-        preview.image = image
-    }
-}

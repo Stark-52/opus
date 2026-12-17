@@ -544,15 +544,6 @@ extension RenderProbeTests {
         let chrome = ChromeViews(top: ChromeBar(edge: .minY), bottom: ChromeBar(edge: .maxY),
                                  tabs: tabs, buttons: buttons, status: ChromeStatusView(frame: .zero), terminal: area)
         _ = ChromeArrangement.arrange(chrome, in: container, layout: .toolbarAndStatus)
-        let drawer = ReplyDrawerView(frame: .zero)
-        drawer.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(drawer)
-        NSLayoutConstraint.activate([
-            drawer.topAnchor.constraint(equalTo: chrome.top.bottomAnchor),
-            drawer.bottomAnchor.constraint(equalTo: area.bottomAnchor),
-            drawer.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            drawer.widthAnchor.constraint(equalToConstant: 340)
-        ])
         let window = RenderProbe.present(container, size: size)
         defer { window.close() }
         container.layoutSubtreeIfNeeded()
@@ -561,7 +552,7 @@ extension RenderProbeTests {
         area.addSubview(terminal)
         let original = terminal.terminalDimensions
         let reader = ReadingView(frame: .zero)
-        reader.install(in: container, terminalArea: area, topBar: chrome.top, replyDrawer: drawer, wide: true)
+        reader.install(in: container, terminalArea: area, topBar: chrome.top)
         window.setContentSize(NSSize(width: 940, height: 900))
         container.layoutSubtreeIfNeeded()
         XCTAssertEqual(terminal.terminalDimensions, original)
@@ -595,7 +586,6 @@ extension RenderProbeTests {
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertTrue(terminal.visibleRowsText(0..<terminal.terminalDimensions.rows).joined().contains("Paysages"))
         XCTAssertEqual(terminal.frame.width, size.width - 28, accuracy: 1)
-        reader.mini.capture(try XCTUnwrap(terminal.terminalContentSnapshot(region: .history(maximumScrollbackRows: 0))))
         try await Task.sleep(nanoseconds: 300_000_000)
         try RenderProbe.snapshot(window, to: "\(out)/reading-\(name.lowercased()).png")
     }

@@ -37,7 +37,6 @@ final class ConversationDrawerTests: XCTestCase {
         drawer.display([second], codex: true, hasOlder: true)
         drawer.display([first, second], codex: true, hasOlder: false)
         XCTAssertTrue(descendants(ReadingPrompt.self, in: drawer).isEmpty)
-        XCTAssertTrue(descendants(TerminalMiniature.self, in: drawer).isEmpty)
         let labels = descendants(NSTextField.self, in: drawer).map(\.stringValue)
         XCTAssertTrue(labels.contains("One") && labels.contains("Two"))
         let copies = drawer.stack.arrangedSubviews.map { row in

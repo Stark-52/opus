@@ -18,7 +18,7 @@ final class ChromeButtonBar: NSView {
         didSet {
             readButton.isActive = reading
             copyButton.setIcon(reading ? "terminal" : "doc.on.clipboard", label: reading ? "Terminal" : "Copier")
-            copyButton.toolTip = reading ? "Terminal miniature (Cmd+Shift+C)" : "Conversation et copie des réponses (Cmd+Shift+C)"
+            copyButton.toolTip = reading ? "Retour au terminal (Esc)" : "Conversation et copie des réponses (Cmd+Shift+C)"
         }
     }
     var onCopy: (() -> Void)?

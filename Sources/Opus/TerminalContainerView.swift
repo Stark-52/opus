@@ -717,6 +717,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func toggleReplyDrawer() {
+        if reader != nil { return toggleReading() }
         drawerDock?.toggle(.reply)
     }
 
@@ -3078,16 +3079,14 @@ extension TerminalContainerView {
         reader = view
         readingPane = pane
         buttonBar.reading = true
-        let wide = bounds.width - OpusPreferences.shared.drawerWidth(for: .reply) >= 440
-        view.install(in: self, terminalArea: terminalArea, topBar: topBar, replyDrawer: replyDrawer, wide: wide)
+        view.install(in: self, terminalArea: terminalArea, topBar: topBar)
         view.prompt.string = pane.readingDraft
         view.prompt.setSelectedRange(NSRange(location: (pane.readingDraft as NSString).length, length: 0))
         view.prompt.attach = { [weak self] input in self?.receive(input) }
         view.onSubmit = { [weak self] in self?.submitReadingPrompt() }
         view.onOlder = { [weak self] in self?.readConversation(older: true) }
         view.onPreview = replyDrawer.onPreview
-        view.mini.onReturn = { [weak self] in self?.toggleReading() }
-        drawerDock?.show(wide ? .reply : .none)
+        drawerDock?.show(.none)
         focusInput()
         readingTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
@@ -3106,7 +3105,7 @@ extension TerminalContainerView {
         dismissAttachmentPreview()
         reader.removeFromSuperview()
         self.reader = nil
-        reader.mini.removeFromSuperview()
+        terminalArea.alphaValue = 1
         buttonBar.reading = false
         drawerDock?.show(.none)
         terminalArea.autoresizesSubviews = true
@@ -3137,7 +3136,6 @@ extension TerminalContainerView {
             toggleReading()
             return
         }
-        if drawerDock?.occupant == .reply, let screen { reader.mini.capture(screen) }
         updateReadingStatus()
         guard self.reader === reader else { return }
         refreshHistory(for: pane, in: reader, older: older)
