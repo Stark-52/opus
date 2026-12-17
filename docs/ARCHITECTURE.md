@@ -71,7 +71,8 @@ Opus.app
 │     ├── TerminalViewDelegate impl (send/sizeChanged/setTerminalTitle/clipboardCopy/…)
 │     ├── FindBarView — Cmd+F find bar over SwiftTerm's built-in scrollback search (Enter = previous match/up, Shift+Enter = next match/down, Esc = close); Cmd+G/Cmd+Shift+G repeat the same two directions, also backs Cmd+Up/Down prompt jump (searches "❯ ")
 │     ├── broadcastArmed — Cmd+Shift+I fans keystrokes out to every pane of the active tab, lit border while armed
-│     ├── deliverAsPaste(_:) (v1.6) — the delivery path for anything that lands as one paste-like operation (Cmd+V, Finder drag-drop, a PromptPalettePanel pick, the Cmd+Ctrl+S clipboard send): wraps the text in `ESC[200~…ESC[201~` bracketed-paste markers PER TARGET PANE, gated on that pane's own currently-negotiated `SwiftTerm.Terminal.bracketedPasteMode` (never hardcoded true), so embedded newlines are delivered as data instead of each one triggering an early submit like a real Return keystroke. A literal `ESC[201~` already inside the payload is stripped first (would otherwise prematurely close the wrapper). `deliver(bytes:)` stays the separate, unwrapped raw-bytes path — used only by the empty-selection Ctrl-C interrupt, which must never be paste-wrapped.
+│     ├── deliverAsPaste(_:) wraps ordinary text per target using that pane's negotiated bracketed paste mode. Ctrl-C travels as raw bytes.
+│     ├── AttachmentShelf shows the active pane's draft just above the bottom bar.
 │     └── copySelectionToPasteboard() / pasteFromPasteboard()
 │
 ├── ClaudeAttention (singleton)
@@ -161,6 +162,20 @@ Unix domain socket at `/tmp/opus.sock`. Client (`opus-attach`) flow:
 4. On every local `SIGWINCH` (via self-pipe), re-send the 9-byte control prefix with new dimensions.
 
 Server scans the leading bytes of every chunk for the magic prefix; matched chunks drive a `setPrimarySize` instead of being forwarded to the child PTY.
+
+## Attachments
+
+`AttachmentInput` reads local file URLs before raw PNG, TIFF or JPEG data and finally text. Finder can advertise an icon and a display name for the same file. The global shortcut uses a fixed AppleScript to read a foreground Finder selection, leaving the clipboard intact. A permission failure stops the action and explains how to copy and paste instead. Both window hosts and the SwiftTerm context menu use the same routing. Plain text keeps its normal paste behaviour. A shell or custom preset gets shell-quoted file paths.
+
+A private `TabPane` owns its `AttachmentDraft`. The two views of a shared backend share a draft. A drop targets the split beneath the pointer and disarms broadcast. Preparation is serial per draft, off the UI thread, with an entry id guarding late results after removal or restart. The shelf reserves 66 points only while populated. A click opens Quick Look through the terminal's responder chain. The Artifacts drawer continues to own Quick Look when its table has focus.
+
+The first unmodified Return inserts a ready draft into one PTY without submitting. Repeats of that key stay consumed until the next press. One bracketed paste per image lets Codex recognise a local file URL and Claude recognise a plain path. ImageIO writes PNGs for raw clipboard data and incompatible formats. Whitespace, quotes and control characters in photo paths trigger a temporary copy with a simple name. Remaining references are JSON-quoted paths in a separate text paste. A custom Send template applies to the draft's references. Cmd+click recognises those quotes, shell escapes and local file URLs, resolving relative paths from the pane's launch directory including a delegated Codex workspace.
+
+`AVAssetImageGenerator` honours the preferred track transform. Samples cover the first 95 percent of the clip to avoid seeking past the last frame. At most six JPEGs with a maximum side of 1600 pixels limit decoding and disk use. The filenames carry actual sample times. The prompt names the folder and individual files so the agent can choose which images to read. A failed seek leaves the remaining samples usable. If decoding fails entirely, Opus keeps the metadata and the original path. No model or external encoder participates.
+
+`AttachmentStorage` owns one private temporary directory per prepared item. Dropping the last reference deletes uninserted files. The TUI may open a pasted path later, so inserted files are pruned on first use in a subsequent process once older than 24 hours.
+
+Run the visual check with an existing output folder in `OPUS_RENDER_PROBE` and `swift test --disable-sandbox --filter RenderProbeTests.testRenderAttachments`. The default fixtures are synthetic. Place a decodable movie named `Walkthrough.mov` there to exercise AVFoundation and check the extracted frames, frame rate and audio metadata.
 
 ## Codex tabs and the delegation bridge
 
@@ -263,7 +278,7 @@ Global hotkeys are registered via Carbon `RegisterEventHotKey`:
 | Cmd+Ctrl+T | 1 | Toggle quick-terminal panel (when displayMode includes panel) |
 | Cmd+Ctrl+M | 2 | Toggle main window (only registered when displayMode includes main) |
 | Cmd+Ctrl+R | 3 | Restart the focused session in place |
-| Cmd+Ctrl+S | 4 | (v1.6) Send the clipboard (or Finder file paths) to the active Claude session — `AppDelegate.sendClipboardToClaude()`. Registered unconditionally, like T/R, not gated behind `displayMode.includesMain` the way id 2 is: falls back to the panel even when hidden, so it stays meaningful regardless of display mode. |
+| Cmd+Ctrl+S | 4 | Stage the Finder selection or paste clipboard contents into the active Claude or Codex pane. A hidden panel or main window can receive the shortcut in any display mode. |
 
 The dispatcher in `hotkeyCallback` reads the `EventHotKeyID.id` and routes accordingly.
 

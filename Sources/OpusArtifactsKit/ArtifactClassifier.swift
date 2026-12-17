@@ -15,8 +15,12 @@ import UniformTypeIdentifiers
 public enum ArtifactClassifier {
 
     public static func defaultIsImage(_ path: String) -> Bool {
-        guard let type = UTType(filenameExtension: (path as NSString).pathExtension) else { return false }
-        return type.conforms(to: .image)
+        let ext = (path as NSString).pathExtension.lowercased()
+        // Launch Services can be unavailable even when ImageIO works.
+        if ["png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "tiff", "tif", "bmp", "avif"].contains(ext) {
+            return true
+        }
+        return UTType(filenameExtension: ext)?.conforms(to: .image) == true
     }
 
     public static func classify(

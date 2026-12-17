@@ -65,6 +65,8 @@ final class ClaudeBackend: NSObject, LocalProcessDelegate {
     /// Whether the running claude is in code mode: set at each spawn, true
     /// when the conversation it reopens began in code mode.
     private(set) var codeModeActive = false
+    private(set) var runsClaude = false
+    private(set) var launchDirectory = ""
 
     /// Spawn claude (idempotent — does nothing if already running).
     func startIfNeeded() {
@@ -147,6 +149,8 @@ final class ClaudeBackend: NSObject, LocalProcessDelegate {
         // queue): the subscribers feed views and `process` is main-thread state.
         let p = LocalProcess(delegate: self, dispatchQueue: .main)
         process = p
+        runsClaude = OpusPreferences.shared.initialCommandPreset == .claude
+        launchDirectory = OpusPreferences.shared.workingDirectory
         // Decide currentSessionId BEFORE building the command — resolvedSpawnCommand
         // needs it for the .none case, and every other spawn effect (the
         // claudeBackendDidSpawn notification below) reads it after this point.

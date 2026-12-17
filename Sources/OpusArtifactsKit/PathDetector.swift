@@ -104,7 +104,10 @@ public enum PathDetector {
         let clicked = Array(rows[clickRow])
         guard !clicked.isEmpty else { return nil }
         let col = min(max(clickColumn, 0), clicked.count - 1)
-        guard isTokenChar(clicked[col]) else { return nil }
+        let embeddedQuote = (clicked[col] == "'" || clicked[col] == "\"")
+            && col > 0 && col + 1 < clicked.count
+            && !clicked[col - 1].isWhitespace && !clicked[col + 1].isWhitespace
+        guard isTokenChar(clicked[col]) || embeddedQuote else { return nil }
 
         let isBlank = { (row: String) in row.allSatisfy(\.isWhitespace) }
         var first = clickRow, last = clickRow
@@ -131,7 +134,7 @@ public enum PathDetector {
         }
         guard let k = clickedWord else { return nil }
 
-        var spans: [String] = []
+        var spans: [String] = [words[k].text]
         for i in max(0, k - maxWordsAround)...k {
             for j in k...min(words.count - 1, k + maxWordsAround) where j > i {
                 let breaks = ((i + 1)...j).filter { words[$0].gap == nil }
@@ -171,7 +174,16 @@ public enum PathDetector {
         var withoutDot = token
         while let l = withoutDot.last, l == "." || trailingWrap.contains(l) { withoutDot.removeLast() }
 
-        return (withoutDot == token ? [token] : [token, withoutDot]).compactMap { text in
+        var candidates = withoutDot == token ? [token] : [token, withoutDot]
+        if span.first == "\"", let literal = try? JSONDecoder().decode(String.self, from: Data(span.utf8)) {
+            candidates.insert(literal, at: 0)
+        } else if token.contains("\\") {
+            candidates.append(token.replacingOccurrences(of: "'\\''", with: "'")
+                .replacingOccurrences(of: "\\ ", with: " "))
+        } else if token.hasPrefix("file:///"), let url = URL(string: token), url.isFileURL {
+            candidates.insert(url.path, at: 0)
+        }
+        return candidates.compactMap { text in
             var name = text
             var line: Int?
             if let suffix = text.range(of: #":[0-9]+(:[0-9]+)?$"#, options: .regularExpression) {

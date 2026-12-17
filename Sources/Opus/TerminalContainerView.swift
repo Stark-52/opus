@@ -25,6 +25,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     weak var host: TerminalContainerHost?
 
     private var terminalArea: NSView!
+    private let shelf = AttachmentShelf(frame: .zero)
+    private var attachmentReturn = AttachmentReturn()
+    private var shelfHeight: NSLayoutConstraint!
+    var previewURL: URL?
     /// Layout A's toolbar: the tabs on the left, the buttons on the right.
     private var topBar: ChromeBar!
     private var tabStrip: ChromeTabStrip!
@@ -186,8 +190,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // call the buildSubviews() defaults below would be the ONLY values
         // that ever apply for that entire session.
         updateTabIndicator()
-        // Accept files dragged from Finder → insert their full path (like Terminal.app).
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes(AttachmentInput.mediaTypes)
+        NotificationCenter.default.addObserver(self, selector: #selector(attachmentsChanged(_:)),
+                                               name: AttachmentDraft.changed, object: nil)
+        refreshAttachments()
         NotificationCenter.default.addObserver(
             self, selector: #selector(preferencesDidChange),
             name: .opusPreferencesDidChange, object: nil
@@ -280,7 +286,12 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         buttonBar = buttons
         bottomBar = bottomBand
         statusBar = status
+        shelfHeight = shelf.heightAnchor.constraint(equalToConstant: 0)
+        shelf.onInsert = { [weak self] in self?.insertAttachments() }
+        shelf.onRemove = { [weak self] id in self?.activePane?.attachments.remove(id) }
+        shelf.onPreview = { [weak self] url in self?.previewAttachment(url) }
         applyChromeLayout(OpusPreferences.shared.chromeLayout)
+        shelfHeight.isActive = true
 
         // Drawers lie over the terminal between the two bars, flush with the
         // container's edges, and are added after everything they cover.
@@ -663,7 +674,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         chromeLayout = layout
         chromeConstraints = ChromeArrangement.arrange(
             ChromeViews(top: topBar, bottom: bottomBar, tabs: tabStrip, buttons: buttonBar,
-                        status: statusBar, terminal: terminalArea),
+                        status: statusBar, terminal: terminalArea, shelf: shelf),
             in: self, layout: layout)
     }
 
@@ -961,7 +972,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             guard terminal.bounds.contains(local), reaches(terminal, at: windowPoint) else { continue }
 
             guard let hit = Self.resolvePathClick(in: terminal, at: local) else { return false }
-            let cwd = OpusPreferences.shared.workingDirectory
+            let cwd = pane.launchDirectory
             let fm = FileManager.default
             guard let found = PathDetector.resolve(rows: hit.rows, clickRow: hit.row, clickColumn: hit.col,
                                                    cwd: cwd, exists: { fm.fileExists(atPath: $0) })
@@ -1199,7 +1210,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private func openInEditor(path: String, line: Int?) {
         let target = line.map { "\(path):\($0)" } ?? path
         let command = OpusPreferences.shared.editorCommand
-            .replacingOccurrences(of: "{target}", with: Self.shellQuote(target))
+            .replacingOccurrences(of: "{target}", with: OpusPreferences.shellSingleQuoted(target))
         DispatchQueue.global(qos: .userInitiated).async {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -1873,6 +1884,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             if activeTabIndex == tabIdx {
                 window?.makeFirstResponder(tabPanes[tabIdx][newIdx].terminal)
             }
+            refreshAttachments()
             refreshActiveTabTitle()
             // The tab's active pane just changed (the closed split may have
             // been the one carrying the dot) — recompute its dot from the
@@ -1949,6 +1961,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         tabPanes[activeTabIndex].append(newPane)
         tabActivePaneIndex[activeTabIndex] = tabPanes[activeTabIndex].count - 1
         window?.makeFirstResponder(newPane.terminal)
+        refreshAttachments()
         refreshActiveTabTitle()
     }
 
@@ -1982,6 +1995,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         guard panes.indices.contains(savedIdx) else { return }
         let pane = panes[savedIdx]
         window?.makeFirstResponder(pane.terminal)
+        refreshAttachments()
         buttonBar.showsClaudeDrawers = !pane.isCodex
         statusBar.usage = pane.isCodex ? [] : usageWindows
         if pane.isCodex {
@@ -2045,15 +2059,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// are DATA, not keystrokes, and doesn't submit until the user actually
     /// presses Return themselves afterward.
     ///
-    /// `enabled` must be the TARGET terminal's own, currently-negotiated
-    /// `SwiftTerm.Terminal.bracketedPasteMode` (set true/false by the CSI
-    /// `?2004h`/`?2004l` sequences the target program sends when it wants
-    /// paste mode) — never a hardcoded `true`. Inventing the markers when
-    /// the target never asked for them would land `ESC[200~`/`ESC[201~` as
-    /// literal garbage characters in that pane instead of being interpreted
-    /// as paste boundaries. `enabled == false` therefore returns the plain
-    /// UTF-8 bytes, unwrapped — byte-for-byte what `deliver(bytes:)` always
-    /// sent, so disabled targets see no behavior change from this fix.
+    /// Shells and custom programs may print the markers literally. Only
+    /// dedicated TUI inputs such as a Codex follow-up or an image use the
+    /// protocol independently of SwiftTerm's mode snapshot.
     ///
     /// Sanitizes exactly one thing out of `text` before wrapping: a literal
     /// `ESC[201~` (the END-paste marker) embedded IN the payload. The
@@ -2122,46 +2130,88 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func pasteFromPasteboard() {
-        guard activePane != nil else { return }
-        let pb = NSPasteboard.general
-        // Files copied/dragged from Finder carry their POSIX path under the
-        // file-URL type, while `.string` is only the display name.
-        // Insert the full shell-quoted path(s), matching Terminal.app.
-        if let paths = Self.filePathsString(from: pb) {
-            sendToActivePane(paths)
-            return
-        }
-        guard let str = pb.string(forType: .string), !str.isEmpty else { return }
-        sendToActivePane(str)
+        if let input = AttachmentInput.read(.general) { receive(input) }
     }
 
-    // MARK: Pasteboard / file-path helpers
+    func receive(_ input: AttachmentInput, template: String? = nil, drop: Bool = false) {
+        guard let pane = activePane else { return }
+        let sources: [Attachment.Source]
+        switch input {
+        case .text(let text):
+            sendToActivePane(AppDelegate.composeSendPayload(template: template ?? "", clipboard: text))
+            return
+        case .files(let urls):
+            guard pane.acceptsAttachments else {
+                let text = urls.map { OpusPreferences.shellSingleQuoted($0.path) }.joined(separator: " ")
+                sendToActivePane(AppDelegate.composeSendPayload(template: template ?? "", clipboard: text) + (drop ? " " : ""))
+                return
+            }
+            sources = urls.map(Attachment.Source.file)
+        case .image(let bytes):
+            guard pane.acceptsAttachments else { NSSound.beep(); return }
+            sources = [.screenshot(bytes)]
+        }
+        broadcastArmed = false
+        drawerDock?.show(.none)
+        window?.makeFirstResponder(pane.terminal)
+        syncAttachmentFocus()
+        pane.attachments.add(sources, template: template)
+    }
 
-    /// Inject text into the active pane's PTY (private wrapper or shared
-    /// backend) — or, while broadcast is armed, into every pane of the
-    /// active tab. Covers both `pasteFromPasteboard` (Cmd+V) and Finder
-    /// drag-drop (`performDragOperation` below), which is exactly what a
-    /// user arming broadcast to paste one prompt into N sessions expects.
-    ///
-    /// FINDING (a) fix round: routes through `deliverAsPaste`, NOT
-    /// `deliver(bytes:)` — text landing here always arrived as one paste-like
-    /// operation (Cmd+V, a Finder drop, a palette pick, Cmd+Ctrl+S), never as
-    /// individual keystrokes, so it always deserves bracketed-paste wrapping
-    /// when the target has asked for it. See `deliverAsPaste`'s doc comment
-    /// for why this can't just call `deliver(bytes:)` with precomputed bytes.
+    func discardAttachments(_ wrapper: PrivateTerminalTab) {
+        tabPanes.joined().first { $0.wrapper === wrapper }?.attachments.clear()
+    }
+
+    func syncAttachmentFocus() {
+        guard tabPanes.indices.contains(activeTabIndex),
+              let index = tabPanes[activeTabIndex].firstIndex(where: { $0.terminal === window?.firstResponder })
+        else { return }
+        if tabActivePaneIndex[activeTabIndex] != index {
+            tabActivePaneIndex[activeTabIndex] = index
+            refreshActiveTabTitle()
+            refreshTabBarStates()
+            refreshAttachments()
+        }
+    }
+
+    @objc private func attachmentsChanged(_ note: Notification) {
+        if let draft = note.object as? AttachmentDraft, draft === activePane?.attachments { refreshAttachments() }
+    }
+
+    private func refreshAttachments() {
+        let entries = activePane?.attachments.entries ?? []
+        if !entries.contains(where: { $0.item?.url == previewURL }) { dismissAttachmentPreview() }
+        shelf.isHidden = entries.isEmpty
+        shelfHeight.constant = entries.isEmpty ? 0 : AttachmentShelf.height
+        shelf.display(entries)
+    }
+
+    func handleAttachmentReturn(_ event: NSEvent) -> Bool {
+        guard let pane = activePane, window?.firstResponder === pane.terminal,
+              !pane.terminal.hasMarkedText() else { return false }
+        switch attachmentReturn.action(pending: !pane.attachments.entries.isEmpty, repeating: event.isARepeat) {
+        case .pass: return false
+        case .consume: return true
+        case .insert: insertAttachments(); return true
+        }
+    }
+
+    private func insertAttachments() {
+        guard let pane = activePane, pane.shellPid > 0,
+              let chunks = pane.attachments.takePastes(codex: pane.isCodex) else { NSSound.beep(); return }
+        broadcastArmed = false
+        window?.makeFirstResponder(pane.terminal)
+        for text in chunks {
+            let bytes = ArraySlice(Self.bracketedPaste(text, enabled: true))
+            if let wrapper = pane.wrapper { wrapper.sendInput(bytes: bytes) }
+            else { ClaudeBackend.shared.send(data: bytes) }
+        }
+    }
+
     private func sendToActivePane(_ text: String) {
         deliverAsPaste(text)
     }
 
-    /// Public entry point for PromptPalettePanel (Cmd+Shift+P, task-1 of the
-    /// v1.6 backlog): insert a picked prompt into the active pane WITHOUT a
-    /// trailing return — the user reviews and submits it themselves, same as
-    /// a plain paste. Reuses `sendToActivePane` verbatim rather than
-    /// duplicating its `deliverAsPaste` call, so this gets the exact same
-    /// broadcast-arming AND bracketed-paste behavior as Cmd+V/Finder-drop for
-    /// free: while broadcast is armed, the prompt lands in every pane of the
-    /// active tab, not just the one on screen, and each pane decides for
-    /// itself (via its own `bracketedPasteMode`) whether to wrap.
     func insertIntoActivePane(_ text: String) {
         guard activePane?.isCodex != true else { return }
         sendToActivePane(text)
@@ -2197,16 +2247,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         }
     }
 
-    /// FINDING (a), v1.6 backlog task-1 fix round — the paste-specific
-    /// counterpart to `deliver(bytes:)` above, and the delivery point for
-    /// EVERYTHING that lands text as one paste-like operation: routed here
-    /// via `sendToActivePane` from `pasteFromPasteboard` (Cmd+V),
-    /// `performDragOperation` (Finder drop), and `insertIntoActivePane`
-    /// (the Cmd+Shift+P palette and the Cmd+Ctrl+S "send clipboard" hotkey).
-    /// Deliberately does NOT touch the empty-selection Ctrl-C interrupt in
-    /// `copySelectionToPasteboard` — see `deliver(bytes:)`'s doc comment for
-    /// why an interrupt must never be wrapped.
-    ///
     /// Can't just compute wrapped bytes once and hand them to
     /// `deliver(bytes:)`/`broadcast(data:)`: `deliver(bytes:)` takes bytes
     /// that are already final, but bracketed-paste wrapping depends on the
@@ -2258,49 +2298,24 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         }
     }
 
-    /// Single-quote a POSIX path so it survives the shell verbatim (spaces,
-    /// parentheses, etc.). Embedded single quotes become the `'\''` idiom.
-    private static func shellQuote(_ path: String) -> String {
-        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    /// If the pasteboard holds file URLs (Finder copy/drag), return their
-    /// shell-quoted POSIX paths joined by spaces. `nil` when no file URLs.
-    ///
-    /// Not `private` (Send to Claude, v1.6 backlog Task 2) — `sendClipboardToClaude()`
-    /// reuses this verbatim to read `NSPasteboard.general` in the same order as
-    /// `pasteFromPasteboard` (file URLs first, then plain string) rather than
-    /// re-deriving the same file-URL-detection + shell-quoting logic a second time.
-    ///
-    /// `static` (palette fix round): reading a pasteboard never depended on a
-    /// container instance, and `sendClipboardToClaude()` had to resolve one
-    /// JUST to call this — which is exactly the resolution now living in
-    /// `AppDelegate.insertIntoActiveClaude`. Static lets that caller read the
-    /// clipboard first and hand the payload to the single shared
-    /// resolve-and-insert helper, instead of keeping a second copy of the
-    /// resolution rules alive next to it.
-    static func filePathsString(from pasteboard: NSPasteboard) -> String? {
-        guard let urls = pasteboard.readObjects(
-                forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty else { return nil }
-        return urls.map { shellQuote($0.path) }.joined(separator: " ")
-    }
-
-    // MARK: Drag & drop (Finder files → path in the terminal)
-
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        Self.filePathsString(from: sender.draggingPasteboard) != nil ? .copy : []
+        sender.draggingPasteboard.availableType(from: AttachmentInput.mediaTypes) == nil ? [] : .copy
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        Self.filePathsString(from: sender.draggingPasteboard) != nil
+        draggingEntered(sender) == .copy
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let paths = Self.filePathsString(from: sender.draggingPasteboard) else { return false }
-        // Trailing space so the next typed argument doesn't glue onto the path.
-        sendToActivePane(paths + " ")
+        guard let input = AttachmentInput.read(sender.draggingPasteboard),
+              tabPanes.indices.contains(activeTabIndex) else { return false }
+        if let pane = tabPanes[activeTabIndex].first(where: {
+            $0.terminal.bounds.contains($0.terminal.convert(sender.draggingLocation, from: nil))
+        }) {
+            window?.makeFirstResponder(pane.terminal)
+            syncAttachmentFocus()
+        }
+        receive(input, drop: true)
         return true
     }
 
@@ -2565,6 +2580,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         guard useSharedTab0,
               tabPanes.indices.contains(0),
               let pane = tabPanes[0].first(where: { $0.wrapper == nil }) else { return }
+        pane.attachments.clear()
         hideDeadOverlay(forPane: pane)
         if let sessionId = note.userInfo?["sessionId"] as? String {
             ClaudeStateStore.shared.bindSession(paneToken: ObjectIdentifier(pane.terminal), sessionId: sessionId)
@@ -2586,6 +2602,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     private func showDeadOverlay(forPane pane: TabPane, isShared: Bool) {
+        pane.attachments.clear()
         let id = ObjectIdentifier(pane.terminal)
         if deadOverlays[id] != nil { return }   // already up
 
@@ -2738,6 +2755,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private func terminalFrame() -> NSRect { terminalArea.bounds }
 
     private func styleTerminal(_ t: TerminalView) {
+        (t as? OpusTerminalView)?.owner = self
         t.autoresizingMask = [.width, .height]
         t.nativeBackgroundColor = .clear
         t.nativeForegroundColor = OpusTheme.cream

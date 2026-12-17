@@ -25,10 +25,14 @@ enum CodexLaunch: Equatable {
         return .interactive
     }
 
+    func launchDirectory(default directory: String) -> String {
+        if case .bridge(let workspace, _) = self { return workspace }
+        return directory
+    }
+
     func command(directory: String, prompt: String? = nil,
                  approval: CodexApproval = .never, sandbox: CodexSandbox = .readOnly) -> String {
-        let cwd: String
-        if case .bridge(let workspace, _) = self { cwd = workspace } else { cwd = directory }
+        let cwd = launchDirectory(default: directory)
         var command = "cd -- " + OpusPreferences.shellSingleQuoted(cwd) + " && exec codex"
         switch self {
         case .interactive:

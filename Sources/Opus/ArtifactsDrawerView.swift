@@ -644,17 +644,9 @@ extension ArtifactsDrawerView: NSMenuDelegate, ArtifactMenuTarget {
 
 // MARK: - QuickLook
 
-// The controller half of QuickLook. The panel finds this by walking the
-// responder chain of the window that was key when it opened, which reaches
-// here because `handleSpace` only fires while the table (a descendant of
-// this view) is first responder.
-//
-// This was originally skipped, with the data source assigned directly in
-// `handleSpace`. A reviewer flagged it and the objection was overruled on
-// the grounds that the app has a single QuickLook call site and no second
-// consumer to arbitrate with. That reasoning was about ARBITRATION and
-// missed the real job of the protocol: without a controller the panel has
-// no owner, drops the assignment and closes immediately.
+// Quick Look drops a directly assigned data source without a controller.
+// The focused table puts this drawer ahead of the attachment shelf's
+// controller in the responder chain.
 extension ArtifactsDrawerView {
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
         return true
@@ -1178,7 +1170,14 @@ private func requestThumbnail(path: String, side: CGFloat, scale: CGFloat,
         scale: scale,
         representationTypes: .thumbnail)
     QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
-        guard let rep else { return }
-        DispatchQueue.main.async { done(rep.nsImage) }
+        if let rep {
+            DispatchQueue.main.async { done(rep.nsImage) }
+        } else if ArtifactClassifier.defaultIsImage(path) {
+            DispatchQueue.global(qos: .utility).async {
+                guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                      let image = try? Attachment.scaled(source, limit: Int(side * scale)) else { return }
+                DispatchQueue.main.async { done(NSImage(cgImage: image, size: .zero)) }
+            }
+        }
     }
 }

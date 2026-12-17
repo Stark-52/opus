@@ -52,6 +52,8 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
     /// the thread id assigned later by the CLI.
     private(set) var sessionId = UUID().uuidString.lowercased()
     private(set) var codex: CodexLaunch?
+    private(set) var runsClaude = false
+    private(set) var launchDirectory = ""
 
     /// This pane runs Claude Code in code mode, for its whole life: a restart
     /// keeps the mode, since the tab was opened as a code mode tab.
@@ -63,7 +65,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
 
     init(frame: NSRect, panel: QuickTerminalPanel?, container: TerminalContainerView?,
          codeMode: Bool = false, prompt: String? = nil, codex: CodexLaunch? = nil) {
-        self.terminal = TerminalView(frame: frame)
+        self.terminal = OpusTerminalView(frame: frame)
         self.codex = codex
         self.codeMode = codex == nil && codeMode
         self.pendingPrompt = prompt
@@ -80,6 +82,8 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
 
     func start() {
         let prefs = OpusPreferences.shared
+        runsClaude = codex == nil && prefs.initialCommandPreset == .claude
+        launchDirectory = codex?.launchDirectory(default: prefs.workingDirectory) ?? prefs.workingDirectory
         let command: String
         if let codex {
             command = codex.command(directory: prefs.workingDirectory, prompt: pendingPrompt,
@@ -125,6 +129,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
     /// sessionId is minted here before `start()` passes it through.
     func restart() {
         BridgeCoordinator.shared.sessionEnded(sessionId)
+        container?.discardAttachments(self)
         self.process = LocalProcess(delegate: self, dispatchQueue: .main)
         sessionId = UUID().uuidString.lowercased()
         if let codex {
@@ -264,7 +269,10 @@ final class TabPane {
     fileprivate var sharedSubscription: UUID?  // non-nil → shared backend
     var title: String = "Claude"
 
+    let attachments: AttachmentDraft
     var isCodex: Bool { wrapper?.codex != nil }
+    var acceptsAttachments: Bool { isCodex || (wrapper?.runsClaude ?? ClaudeBackend.shared.runsClaude) }
+    var launchDirectory: String { wrapper?.launchDirectory ?? ClaudeBackend.shared.launchDirectory }
 
     /// Whether this pane's claude runs in code mode: a private pane's own
     /// choice, the shared backend's for a shared pane.
@@ -288,11 +296,12 @@ final class TabPane {
     }
 
     private init(frame: NSRect, wrapper: PrivateTerminalTab?) {
+        self.attachments = wrapper == nil ? .shared : AttachmentDraft()
         if let wrapper {
             self.terminal = wrapper.terminal
             self.title = wrapper.title
         } else {
-            self.terminal = TerminalView(frame: frame)
+            self.terminal = OpusTerminalView(frame: frame)
         }
         self.wrapper = wrapper
     }
@@ -667,6 +676,7 @@ final class QuickTerminalPanel: NSObject {
             }
         }
 
+        if mods.isEmpty, ev.keyCode == 36 || ev.keyCode == 76, container.handleAttachmentReturn(ev) { return nil }
         // T is key code 17 on AZERTY and QWERTY. Match the physical key
         // because Option can turn the character into a symbol or a dead key.
         if mods == [.command, .shift], ev.keyCode == 17 {
@@ -694,7 +704,10 @@ final class QuickTerminalPanel: NSObject {
                 case "w": container.closeActivePane(); return nil
                 case "d": container.splitActivePane(vertical: true); return nil   // side-by-side (iTerm2 convention)
                 case "c": container.copySelectionToPasteboard(); return nil
-                case "v": container.pasteFromPasteboard(); return nil
+                case "v":
+                    if ev.window?.firstResponder is NSTextView { return ev }
+                    container.pasteFromPasteboard()
+                    return nil
                 case ",": SettingsWindowController.shared.show(); return nil
                 case "f": container.toggleFindBar(); return nil
                 case "g": container.searchUpInActivePane(); return nil   // Fix 5b (v1.4.1): Cmd+G repeats UP
@@ -1457,100 +1470,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return hasPanel ? .hiddenPanel : .hiddenMainWindow
     }
 
-    /// Insert text into whichever Claude surface the user is looking at,
-    /// falling back to a hidden surface (and then revealing it) rather than
-    /// dropping the text. THE single resolve-and-insert path: Cmd+Ctrl+S
-    /// (`sendClipboardToClaude`) and the Cmd+Shift+P palette both go through
-    /// it, so "which surface gets the text" cannot drift between them.
-    ///
-    /// The palette used to call `activeRestartContainer()` directly and
-    /// silently `return` on nil — and nil is exactly what it got, because
-    /// opening the palette took key status away from the panel, which
-    /// autohid it (fixed separately in `panelDidResignKey`), which made every
-    /// branch of that resolution fail. The pick then went nowhere at all, with
-    /// no feedback. Even with the autohide fixed, routing through this helper
-    /// means a pick can never be dropped just because nothing happened to be
-    /// visible at commit time.
-    ///
-    /// Targeting reuses `activeRestartContainer()` (same rule as the restart
-    /// hotkey) rather than always targeting the panel, so a focused Main
-    /// Window gets the text where the user is actually looking. Only when
-    /// NOTHING is visible (the "zero windows on the current Space" case) does
-    /// this fall back to the panel specifically — even hidden — and then
-    /// reveal it, because that's the only surface guaranteed to exist across
-    /// every display mode that includes a panel at all. If the resolved
-    /// container was already visible, nothing extra is revealed (a background
-    /// panel object staying hidden while the visible Main Window receives the
-    /// text is correct — popping open a second, unrelated surface would not
-    /// be).
-    ///
-    /// Fix round finding F8: `nativePanel` is `nil` under `.mainOnly` (see
-    /// `OpusDisplayMode.includesPanel` — false only for that mode), so with
-    /// the main window ordered out AND nothing key, BOTH the resolved
-    /// container and the panel fallback are `nil` and the whole call used to
-    /// be a silent no-op — no text sent, no surface revealed, no feedback at
-    /// all. `.hiddenMainWindow` gives that combination the same "fall back to
-    /// a surface even if hidden, then reveal it" treatment the panel already
-    /// got: `MainTerminalWindow.shared` is guaranteed to exist there
-    /// (`.mainOnly` implies `includesMain`, which is what got it instantiated
-    /// at launch — see `applicationDidFinishLaunching`), so its
-    /// `terminalContainer` is a safe, real fallback target, and `.show()` is
-    /// the exact same reveal API `showMainWindowAction`/
-    /// `applicationShouldHandleReopen` already use elsewhere in this file.
     func insertIntoActiveClaude(_ text: String) {
         guard !text.isEmpty else { return }
+        withInsertionTarget { $0.insertIntoActivePane(text) }
+    }
+
+    // A palette or a Finder automation prompt can take key status from
+    // the panel. Keep a hidden surface as fallback in every display mode.
+    private func withInsertionTarget(_ insert: (TerminalContainerView) -> Void) {
         let resolved = activeRestartContainer()
         switch Self.insertionTarget(resolved: resolved != nil, hasPanel: nativePanel != nil) {
         case .resolvedSurface:
-            resolved?.insertIntoActivePane(text)
+            if let resolved { insert(resolved) }
         case .hiddenPanel:
             guard let panel = nativePanel else { return }
-            panel.terminalContainer.insertIntoActivePane(text)
+            insert(panel.terminalContainer)
             // `toggleNativePanel()` is the same reveal API the hotkey uses;
             // gated on !isVisible so an already-visible panel is never
             // toggled shut.
             if !panel.isVisible { toggleNativePanel() }
         case .hiddenMainWindow:
-            MainTerminalWindow.shared.terminalContainer.insertIntoActivePane(text)
+            insert(MainTerminalWindow.shared.terminalContainer)
             if MainTerminalWindow.shared.window?.isVisible != true {
                 MainTerminalWindow.shared.show()
             }
         }
     }
 
-    /// Cmd+Ctrl+S (v1.6 backlog, Task 2): send the clipboard to the active
-    /// Claude session. Clipboard read order mirrors `pasteFromPasteboard`
-    /// (file URLs first, then plain string) via the same
-    /// `filePathsString(from:)` helper — Finder-copied files land as
-    /// shell-quoted paths, exactly like Cmd+V.
-    ///
-    /// Targeting (and the hidden-surface fallbacks that go with it) lives in
-    /// `insertIntoActiveClaude` — read that doc comment for the rules.
     func sendClipboardToClaude() {
-        let pb = NSPasteboard.general
-        let clipboard = TerminalContainerView.filePathsString(from: pb)
-            ?? pb.string(forType: .string) ?? ""
-        guard !clipboard.isEmpty else { return }   // nothing to send — no beep, no panel
-
-        let payload = Self.composeSendPayload(
-            template: OpusPreferences.shared.sendToClaudeTemplate,
-            clipboard: clipboard
-        )
-        guard !payload.isEmpty else { return }
-
-        // No trailing carriage return — same rule as the Task 1 palette: the
-        // user reviews and submits themselves. `insertIntoActivePane` routes
-        // through the exact same `sendToActivePane`/`deliver(bytes:)` path as
-        // a normal Cmd+V paste, so multi-line clipboard content (embedded
-        // newlines) is handled identically to a plain paste — Task 1's report
-        // found no separate auto-submit issue to mitigate beyond that.
-        //
-        // Resolution + reveal (including the F8 hidden-surface fallbacks
-        // described above) now live in `insertIntoActiveClaude`, shared with
-        // the Cmd+Shift+P palette instead of being spelled out twice. The
-        // clipboard read no longer needs a resolved container at all —
-        // `filePathsString(from:)` is static.
-        insertIntoActiveClaude(payload)
+        var input: AttachmentInput?
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder",
+           NSApp.keyWindow == nil {
+            do {
+                let files = try AttachmentInput.finderSelection()
+                if !files.isEmpty { input = .files(files) }
+            } catch {
+                // A denied selection must never silently send unrelated clipboard contents.
+                let alert = NSAlert()
+                alert.messageText = "Cannot read the Finder selection"
+                alert.informativeText = "Allow Finder access in Privacy & Security → Automation, or copy the files and paste them in Opus."
+                alert.runModal()
+                return
+            }
+        }
+        guard let input = input ?? AttachmentInput.read(.general) else { return }
+        withInsertionTarget { $0.receive(input, template: OpusPreferences.shared.sendToClaudeTemplate) }
     }
 
     /// Pure template substitution — static so tests exercise it without
@@ -1761,11 +1725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         NSLog("Opus hotkey Cmd+Ctrl+R registered (status=\(statusR))")
 
-        // Cmd+Ctrl+S → send the clipboard to the active Claude session
-        // (v1.6 backlog, Task 2). kVK_ANSI_S = 1 — unconditional, like T/R,
-        // not gated behind displayMode.includesMain the way id 2 (M) is:
-        // sendClipboardToClaude() falls back to the panel even when it's
-        // hidden, so the hotkey is meaningful regardless of display mode.
+        // A hidden panel can receive a Finder selection even in panel-only mode.
         let idS = EventHotKeyID(signature: OSType(0x4F505553), id: 4)
         let statusS = RegisterEventHotKey(
             1,                                     // kVK_ANSI_S

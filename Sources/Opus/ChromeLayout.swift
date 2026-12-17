@@ -36,6 +36,7 @@ struct ChromeViews {
     let buttons: ChromeButtonBar
     let status: ChromeStatusView
     let terminal: NSView
+    var shelf: NSView? = nil
 }
 
 enum ChromeArrangement {
@@ -72,6 +73,10 @@ enum ChromeArrangement {
         for view in [v.terminal, v.top, v.bottom] where view.superview !== container {
             container.addSubview(view)
         }
+        if let shelf = v.shelf, shelf.superview !== container {
+            container.addSubview(shelf)
+            shelf.translatesAutoresizingMaskIntoConstraints = false
+        }
         let isA = layout == .toolbarAndStatus
         let bar = isA ? v.top : v.bottom
         for (view, parent) in [(v.tabs as NSView, bar), (v.buttons, bar), (v.status, v.bottom)]
@@ -103,7 +108,7 @@ enum ChromeArrangement {
             v.terminal.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: padding),
             v.terminal.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -padding),
             v.terminal.topAnchor.constraint(equalTo: v.top.bottomAnchor, constant: isA ? gap : padding),
-            v.terminal.bottomAnchor.constraint(equalTo: v.bottom.topAnchor, constant: -gap),
+            v.terminal.bottomAnchor.constraint(equalTo: v.shelf?.topAnchor ?? v.bottom.topAnchor, constant: -gap),
 
             v.tabs.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: padding),
             v.tabs.topAnchor.constraint(equalTo: bar.topAnchor),
@@ -112,6 +117,13 @@ enum ChromeArrangement {
             v.buttons.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             v.status.centerYAnchor.constraint(equalTo: v.bottom.centerYAnchor),
         ]
+        if let shelf = v.shelf {
+            constraints += [
+                shelf.leadingAnchor.constraint(equalTo: v.terminal.leadingAnchor),
+                shelf.trailingAnchor.constraint(equalTo: v.terminal.trailingAnchor),
+                shelf.bottomAnchor.constraint(equalTo: v.bottom.topAnchor)
+            ]
+        }
         if isA {
             constraints += [
                 v.tabs.trailingAnchor.constraint(equalTo: v.buttons.leadingAnchor, constant: -12),

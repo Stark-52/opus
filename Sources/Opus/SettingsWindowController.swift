@@ -206,7 +206,7 @@ final class SettingsWindowController: NSWindowController {
         let sendTemplateField = NSTextField(string: OpusPreferences.shared.sendToClaudeTemplate)
         sendTemplateField.target = self
         sendTemplateField.action = #selector(onSendToClaudeTemplateSubmitted(_:))
-        let sendTemplateTooltip = "Use {clipboard} where the copied text should go."
+        let sendTemplateTooltip = "Use {clipboard} for the copied text or file references in Claude and Codex."
         sendTemplateLabel.toolTip = sendTemplateTooltip
         sendTemplateField.toolTip = sendTemplateTooltip
         self.sendToClaudeTemplateField = sendTemplateField

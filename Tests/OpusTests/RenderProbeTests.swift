@@ -89,6 +89,58 @@ final class RenderProbeTests: XCTestCase {
                                 to: (out as NSString).appendingPathComponent("tab-strip-code-mode.png"))
     }
 
+    @MainActor
+    func testRenderAttachments() async throws {
+        let out = try folderOrSkip()
+        let folder = URL(fileURLWithPath: out)
+        func photo(_ name: String, _ hue: CGFloat) async throws -> Attachment {
+            let path = RenderProbe.image(named: name, in: out, hue: hue)
+            return try await Attachment.prepare(.file(URL(fileURLWithPath: path)))
+        }
+        let image = try await photo("Colour study.png", 0.48)
+        let movie = folder.appendingPathComponent("Walkthrough.mov")
+        let clip: Attachment
+        if FileManager.default.fileExists(atPath: movie.path) {
+            clip = try await Attachment.prepare(.file(movie))
+            XCTAssertNotNil(clip.thumbnail)
+            XCTAssertTrue(clip.reference.contains("fps"))
+            XCTAssertTrue(clip.reference.contains("audio"))
+            XCTAssertTrue(clip.reference.contains(".jpg"))
+        } else {
+            let poster = try await photo("Poster.png", 0.04)
+            let thumbnail = try XCTUnwrap(poster.thumbnail)
+            clip = await Attachment.sampledMovie(movie, seconds: 24, metadata: ["0:24", "8 MB"]) { (thumbnail, $0) }
+        }
+        let document = Attachment(url: folder.appendingPathComponent("Review notes.pdf"), subtitle: "PDF · 4 pages")
+        for codex in [false, true] {
+            let container = NSView()
+            let terminal = TerminalView(frame: NSRect(x: 0, y: 0, width: 820, height: 190))
+            terminal.nativeBackgroundColor = .clear
+            terminal.nativeForegroundColor = OpusTheme.cream
+            terminal.feed(text: "\r\n\r\n  \(codex ? "›" : "❯") Compare the colours in these files.")
+            let tabs = ChromeTabStrip(frame: .zero)
+            tabs.titles = ["Claude", "Code mode", "Codex"]
+            tabs.states = [.idle, .idle, .idle]
+            tabs.codeModes = [false, true, false]
+            tabs.codexTabs = [false, false, true]
+            tabs.activeIndex = codex ? 2 : 0
+            let buttons = ChromeButtonBar(frame: .zero)
+            buttons.showsClaudeDrawers = !codex
+            let shelf = AttachmentShelf(frame: .zero)
+            let views = ChromeViews(top: ChromeBar(edge: .minY), bottom: ChromeBar(edge: .maxY),
+                                    tabs: tabs, buttons: buttons, status: ChromeStatusView(frame: .zero),
+                                    terminal: terminal, shelf: shelf)
+            _ = ChromeArrangement.arrange(views, in: container, layout: codex ? .singleBottomBar : .toolbarAndStatus)
+            shelf.heightAnchor.constraint(equalToConstant: AttachmentShelf.height).isActive = true
+            var entries = [image, clip, document].map { AttachmentDraft.Entry(name: $0.url.lastPathComponent, item: $0) }
+            if codex { entries.remove(at: 2) }
+            shelf.display(entries)
+            let name = codex ? "attachments-codex.png" : "attachments-claude.png"
+            try RenderProbe.capture(container, size: NSSize(width: codex ? 640 : 840, height: 248),
+                                    to: folder.appendingPathComponent(name).path)
+        }
+    }
+
     func testRenderArtifactsDrawer() throws {
         let out = try folderOrSkip()
         let files = (out as NSString).appendingPathComponent("artifacts-fixtures")
