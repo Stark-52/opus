@@ -2,11 +2,6 @@
 // OpusBridgeKit). It listens on a socket of its own, apart from
 // /tmp/opus.sock (raw bytes for the shared session) and /tmp/opus-events.sock
 // (hooks): one request per connection, one JSON line in, JSON lines out.
-//
-// BridgeCoordinator does the work on the main thread: it opens a tab in the
-// background with the task as the first prompt (or types a follow-up
-// into an idle bridge session), then follows Claude hooks or a Codex rollout until
-// the turn ends, and sends back the final answer read off the transcript.
 
 import Foundation
 import Darwin
@@ -187,10 +182,8 @@ final class BridgeCoordinator {
 
         guard let session = request.session else {
             let launch: CodexLaunch?
-            let locator: CodexRolloutLocator?
             if request.op == .askGPT {
-                // Capture the launch boundary before the PTY can create a
-                // rollout. The task must survive argv exactly for matching.
+                // The task must survive argv exactly for rollout matching.
                 guard !task.contains("\0") else {
                     return reply(BridgeMessage(kind: .error, message: "Codex prompt contains a NUL byte."))
                 }
@@ -198,21 +191,19 @@ final class BridgeCoordinator {
                     return reply(BridgeMessage(kind: .error, message: "Missing or invalid Codex working directory."))
                 }
                 launch = .bridge(directory: directory, write: request.write)
-                locator = CodexRolloutLocator(directory: directory, task: task)
             } else {
                 launch = nil
-                locator = nil
             }
             guard let container = AppDelegate.shared?.bridgeContainer(),
                   let session = container.spawnNewTab(codeMode: launch == nil && request.codeMode, prompt: task,
                                                      activate: false, codex: launch) else {
                 return reply(BridgeMessage(kind: .error, message: "Opus n'a aucune fenêtre où ouvrir l'onglet."))
             }
-            if let locator {
-                guard let pid = container.privatePane(forSession: session)?.shellPid, pid > 0 else {
+            if launch != nil {
+                guard let pane = container.privatePane(forSession: session), pane.shellPid > 0,
+                      let bridge = pane.wrapper?.codexMonitor else {
                     return reply(BridgeMessage(kind: .error, message: "Codex failed to start."))
                 }
-                let bridge = CodexBridge(session: session) { locator.find() }
                 codexTabs[session] = bridge
                 bridge.start(reply: reply)
                 return
@@ -228,8 +219,9 @@ final class BridgeCoordinator {
                                        message: "Aucun onglet privé d'Opus ne porte la session \(session)."))
         }
         if let bridge = codexTabs[session] {
+            let pid = pane.shellPid
             bridge.request(wait: true, submit: { [weak container, weak pane] in
-                guard let container, let pane, pane.wrapper?.sessionId == session, pane.shellPid > 0,
+                guard let container, let pane, pane.wrapper?.sessionId == session, pid > 0, pane.shellPid == pid,
                       !container.paneHasKeyboardFocus(pane) else { return false }
                 container.submitPrompt(task, to: pane)
                 return true

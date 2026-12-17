@@ -1990,8 +1990,13 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         updateTabIndicator()
 
         guard tabPanes.indices.contains(index) else { return }
-        let savedIdx = tabActivePaneIndex.indices.contains(index) ? tabActivePaneIndex[index] : 0
         let panes = tabPanes[index]
+        if panes.first?.isCodex == true, tabStrip.states.indices.contains(index),
+           [.needsInput, .done].contains(tabStrip.states[index]),
+           let target = panes.firstIndex(where: { $0.wrapper?.codexMonitor?.activity == tabStrip.states[index] }) {
+            tabActivePaneIndex[index] = target
+        }
+        let savedIdx = tabActivePaneIndex.indices.contains(index) ? tabActivePaneIndex[index] : 0
         guard panes.indices.contains(savedIdx) else { return }
         let pane = panes[savedIdx]
         window?.makeFirstResponder(pane.terminal)
@@ -1999,6 +2004,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         buttonBar.showsClaudeDrawers = !pane.isCodex
         statusBar.usage = pane.isCodex ? [] : usageWindows
         if pane.isCodex {
+            pane.wrapper?.codexMonitor?.markSeen()
+            refreshTabBarStates()
             swipeTarget = nil
             swipeTracker = DrawerSwipeTracker()
             drawerDock?.show(.none)
@@ -2393,12 +2400,15 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         tabStrip.codeModes = tabPanes.map { $0.first?.codeMode ?? false }
     }
 
-    private func refreshTabBarStates() {
+    func refreshTabBarStates() {
         refreshTabCodeModes()
         tabStrip.states = tabPanes.indices.map { tabIdx -> PaneActivity in
             let panes = tabPanes[tabIdx]
             let idx = tabActivePaneIndex.indices.contains(tabIdx) ? tabActivePaneIndex[tabIdx] : 0
             guard panes.indices.contains(idx) else { return .idle }
+            if panes[idx].isCodex {
+                return ClaudeAvatar.strongest(panes.compactMap { $0.wrapper?.codexMonitor?.activity })
+            }
             guard let sessionId = sessionId(for: panes[idx]) else { return .idle }
             return ClaudeStateStore.shared.state(forSessionId: sessionId)
         }
@@ -2408,7 +2418,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // (paneActivityChanged, closePane, markActiveTabSeen,
         // updateTabIndicator) keeps this one current for free too.
         activeActivity = tabStrip.states.indices.contains(activeTabIndex) ? tabStrip.states[activeTabIndex] : .idle
-        MenuBarAvatar.shared.report(tabStrip.states, from: self, titles: tabStrip.titles,
+        MenuBarAvatar.shared.report(tabStrip.states, from: self, titles: tabStrip.titles, codex: tabStrip.codexTabs,
                                     describe: { [weak self] index in self?.tabStrip.stateLine(forTab: index) }) { [weak self] index in
             self?.switchTab(to: index)
         }
@@ -2440,6 +2450,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let idx = tabActivePaneIndex.indices.contains(activeTabIndex) ? tabActivePaneIndex[activeTabIndex] : 0
         let panes = tabPanes[activeTabIndex]
         guard panes.indices.contains(idx) else { return }
+        panes[idx].wrapper?.codexMonitor?.markSeen()
         if let sessionId = sessionId(for: panes[idx]) {
             ClaudeStateStore.shared.markSeen(sessionId: sessionId)
         }

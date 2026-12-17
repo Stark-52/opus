@@ -383,3 +383,34 @@ final class RenderProbeTests: XCTestCase {
                                 to: (out as NSString).appendingPathComponent("reply-drawer-quote.png"))
     }
 }
+
+extension RenderProbeTests {
+    func testRenderCodexAvatars() throws {
+        let out = URL(fileURLWithPath: try folderOrSkip())
+        let states: [(PaneActivity, String)] = [(.idle, "idle"), (.working, "working"),
+                                                (.needsInput, "waiting"), (.done, "done")]
+        for (state, name) in states {
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: 200,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            OpusTheme.fieldBackground.setFill()
+            NSRect(x: 0, y: 0, width: 400, height: 200).fill()
+            let pose = ClaudeAvatar.pose(state, time: 0.18) ?? ClaudeAvatar.Pose(eyes: .closed, asleep: true)
+            ClaudeAvatar.draw(pose, color: OpusTheme.activityColor(state) ?? OpusTheme.cream(0.5),
+                              in: ClaudeAvatar.fittedRect(in: NSRect(x: 20, y: 20, width: 160, height: 160)))
+            CodexAvatar.draw(CodexAvatar.pose(state, time: 0.18), in: NSRect(x: 220, y: 20, width: 160, height: 160))
+            NSGraphicsContext.restoreGraphicsState()
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: out.appendingPathComponent("avatars-\(name).png"))
+        }
+        let strip = ChromeTabStrip(frame: .zero)
+        strip.titles = ["Claude", "Idle", "Working", "Waiting", "Done"]
+        strip.codexTabs = [false, true, true, true, true]
+        strip.states = [.working] + states.map { $0.0 }
+        try RenderProbe.capture(strip, size: NSSize(width: 520, height: 32),
+                                to: out.appendingPathComponent("avatars-strip.png").path)
+    }
+}

@@ -24,13 +24,11 @@
 import Foundation
 import OpusArtifactsKit
 
-/// What a single Claude session is doing right now, as far as the hook
-/// stream can tell. Drives the tabs' dot color (see ChromeTabStrip.draw).
 enum PaneActivity: Equatable {
-    case idle        // no dot
-    case working     // cyan dot — prompt in flight / tool running
-    case needsInput  // red dot — permission/idle/elicitation/agent_needs_input
-    case done        // green dot — turn ended, or agent reported completion
+    case idle
+    case working
+    case needsInput
+    case done
 }
 
 /// Posted on the main queue whenever ANY session's PaneActivity actually

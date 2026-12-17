@@ -13,8 +13,24 @@ struct CodexRollout {
 
     private(set) var state: State = .working
     var awaitingStart: Bool { state == .working && turn == nil }
-    private var turn: String?
+    private(set) var turn: String?
+    private(set) var firstEnd: State?
+    private(set) var starts = 0
+    private var resumedAt: Date?
+
+    init(resumedAt: Date? = nil) { self.resumedAt = resumedAt }
+
+    var activity: PaneActivity {
+        switch state {
+        case .working: return awaitingStart ? .idle : .working
+        case .done: return .done
+        case .needsInput: return .needsInput
+        case .aborted: return .idle
+        }
+    }
+
     private var answer: String?
+    private var waitingCall: String?
     private var partial = Data()
     private var offset: UInt64 = 0
     private var inode: ino_t?
@@ -24,6 +40,7 @@ struct CodexRollout {
     mutating func awaitNextTurn() {
         turn = nil
         answer = nil
+        waitingCall = nil
         state = .working
     }
 
@@ -35,6 +52,11 @@ struct CodexRollout {
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= offset,
               inode == nil || inode == info.st_ino else { throw CocoaError(.fileReadCorruptFile) }
+        firstEnd = nil
+        // Resume can reopen a transcript hundreds of megabytes long.
+        if inode == nil, resumedAt != nil, info.st_size > 1024 * 1024 {
+            offset = UInt64(info.st_size) - 1024 * 1024
+        }
         inode = info.st_ino
         try handle.seek(toOffset: offset)
         while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
@@ -59,7 +81,17 @@ struct CodexRollout {
               let payload = row["payload"] as? [String: Any],
               let type = payload["type"] as? String else { return }
         if row["type"] as? String == "response_item" {
-            if turn != nil, type == "message", payload["role"] as? String == "assistant",
+            guard turn != nil else { return }
+            if type == "function_call", let name = payload["name"] as? String,
+               ["request_user_input", "request_permissions"].contains(name) {
+                waitingCall = payload["call_id"] as? String
+                state = .needsInput
+            } else if state == .needsInput, ["function_call_output", "custom_tool_call_output"].contains(type),
+                      waitingCall == nil || payload["call_id"] as? String == waitingCall {
+                waitingCall = nil
+                state = .working
+            }
+            if type == "message", payload["role"] as? String == "assistant",
                payload["phase"] as? String == "final_answer",
                let content = payload["content"] as? [[String: Any]] {
                 answer = content.filter { $0["type"] as? String == "output_text" }
@@ -70,6 +102,12 @@ struct CodexRollout {
         guard row["type"] as? String == "event_msg" else { return }
         let id = payload["turn_id"] as? String
         if type == "task_started", let id {
+            if let resumedAt {
+                guard let date = Self.timestamp(row), date.timeIntervalSince(resumedAt) >= -0.001 else { return }
+                self.resumedAt = nil
+            }
+            if let turn, turn != id, firstEnd == nil { firstEnd = .aborted }
+            starts += 1
             awaitNextTurn()
             turn = id
             return
@@ -78,16 +116,31 @@ struct CodexRollout {
         switch type {
         case "task_complete":
             state = .done(payload["last_agent_message"] as? String ?? answer ?? "")
+            if firstEnd == nil { firstEnd = state }
             self.turn = nil
         case "turn_aborted":
             state = .aborted
+            if firstEnd == nil { firstEnd = state }
             self.turn = nil
-        case "exec_approval_request", "apply_patch_approval_request", "request_user_input":
+        case "exec_approval_request", "apply_patch_approval_request", "request_user_input", "request_permissions":
+            waitingCall = payload["call_id"] as? String
             state = .needsInput
+        case "exec_command_begin", "patch_apply_begin", "user_input_response", "approval_response",
+             "user_message", "request_user_input_response":
+            if let waitingCall, let id = payload["call_id"] as? String, id != waitingCall { return }
+            waitingCall = nil
+            state = .working
         case "agent_message":
             if payload["phase"] as? String == "final_answer" { answer = payload["message"] as? String }
         default:
             break
         }
+    }
+
+    static func timestamp(_ row: [String: Any]) -> Date? {
+        guard let stamp = row["timestamp"] as? String else { return nil }
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return parser.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
     }
 }

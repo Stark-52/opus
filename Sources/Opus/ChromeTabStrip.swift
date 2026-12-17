@@ -1,6 +1,6 @@
 // ChromeTabStrip: the window's tabs, compact and aligned left like Safari's:
-// each as wide as its title within a floor and a ceiling, the Claude avatar
-// (ClaudeAvatar) before the title, a "+" after the last. Shown with a single tab too, whose
+// each as wide as its title within a floor and a ceiling, the session avatar
+// before the title, a "+" after the last. Shown with a single tab too, whose
 // title then reads as the window's.
 
 import AppKit
@@ -31,7 +31,6 @@ final class ChromeTabStrip: NSView {
             invalidateIntrinsicContentSize()
         }
     }
-    /// Codex uses the avatar slot for a static terminal prompt.
     var codexTabs: [Bool] = [] {
         didSet { if oldValue != codexTabs { needsDisplay = true } }
     }
@@ -45,6 +44,11 @@ final class ChromeTabStrip: NSView {
             return "\(codeModeMarker) \(titles[index].isEmpty ? "Claude" : titles[index])"
         }
     }
+    private func tabTitle(_ index: Int) -> String {
+        if !titles[index].isEmpty { return titles[index] }
+        return codexTabs[safe: index] == true ? "Codex" : "Claude"
+    }
+
     private var laidOutTitles: [String] { Self.shownTitles(titles, codeModes: codeModes) }
 
     /// One per tab, same index space as `titles`; missing entries draw no avatar.
@@ -61,11 +65,12 @@ final class ChromeTabStrip: NSView {
                 }
                 // A new tab says hello with a spin (not the very first fill).
                 if !oldValue.isEmpty, states.count > oldValue.count, !reduceMotion {
-                    for index in oldValue.count..<states.count { moments[index] = (.celebrate, now) }
+                    for index in oldValue.count..<states.count where codexTabs[safe: index] != true { moments[index] = (.celebrate, now) }
                 }
             } else {
                 for index in states.indices where oldValue[index] != states[index] {
                     stateSince[index] = Date()
+                    if codexTabs[safe: index] == true { continue }
                     // A resting avatar has no color to fade to: no fade, no frames.
                     if !reduceMotion, states[index] != .idle {
                         fades[index] = (OpusTheme.activityColor(oldValue[index]) ?? OpusTheme.cream(0.25), now)
@@ -200,7 +205,7 @@ final class ChromeTabStrip: NSView {
 
     /// What Claude is doing in a tab and for how long, for its tooltip;
     /// nil when idle.
-    static func stateLine(_ activity: PaneActivity, for elapsed: TimeInterval) -> String? {
+    static func stateLine(_ activity: PaneActivity, for elapsed: TimeInterval, name: String = "Claude") -> String? {
         let minutes = Int(elapsed / 60)
         let span: String
         switch minutes {
@@ -210,9 +215,9 @@ final class ChromeTabStrip: NSView {
         }
         switch activity {
         case .idle: return nil
-        case .working: return "Claude travaille depuis \(span)"
-        case .needsInput: return "Claude t'attend depuis \(span)"
-        case .done: return "Claude a fini il y a \(span)"
+        case .working: return "\(name) travaille depuis \(span)"
+        case .needsInput: return "\(name) t'attend depuis \(span)"
+        case .done: return "\(name) a fini il y a \(span)"
         }
     }
 
@@ -220,7 +225,8 @@ final class ChromeTabStrip: NSView {
     /// VoiceOver; nil at rest.
     func stateLine(forTab index: Int) -> String? {
         guard states.indices.contains(index), stateSince.indices.contains(index) else { return nil }
-        return Self.stateLine(states[index], for: Date().timeIntervalSince(stateSince[index]))
+        return Self.stateLine(states[index], for: Date().timeIntervalSince(stateSince[index]),
+                              name: codexTabs[safe: index] == true ? "Codex" : "Claude")
     }
 
     /// A tab's tooltip: its title, and the shortcut that reaches it when it
@@ -318,27 +324,6 @@ final class ChromeTabStrip: NSView {
         animationTimer = timer
     }
 
-    // Strokes, not text: laying out ">_" through CoreText aborted the whole app
-    // (nil font inside -[NSAttributedString size]) while the tab strip redrew.
-    static func drawCodexMark(in box: NSRect) {
-        NSColor.systemMint.setStroke()
-        let unit = box.height / 12
-        let chevron = NSBezierPath()
-        chevron.lineWidth = 1.8 * unit
-        chevron.lineCapStyle = .round
-        chevron.lineJoinStyle = .round
-        chevron.move(to: NSPoint(x: box.minX + 1.5 * unit, y: box.minY + 9.5 * unit))
-        chevron.line(to: NSPoint(x: box.minX + 5.5 * unit, y: box.minY + 6.5 * unit))
-        chevron.line(to: NSPoint(x: box.minX + 1.5 * unit, y: box.minY + 3.5 * unit))
-        chevron.stroke()
-        let underscore = NSBezierPath()
-        underscore.lineWidth = 1.8 * unit
-        underscore.lineCapStyle = .round
-        underscore.move(to: NSPoint(x: box.minX + 7 * unit, y: box.minY + 3 * unit))
-        underscore.line(to: NSPoint(x: box.maxX - 1 * unit, y: box.minY + 3 * unit))
-        underscore.stroke()
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         let (tabs, plus) = layoutRects()
         NSGraphicsContext.saveGraphicsState()
@@ -352,7 +337,8 @@ final class ChromeTabStrip: NSView {
             var textX = rect.minX + 8
             if codexTabs[safe: index] == true {
                 let size = ClaudeAvatar.tabSize
-                Self.drawCodexMark(in: NSRect(x: textX, y: rect.midY - size / 2, width: size, height: size))
+                let pose = CodexAvatar.pose(states[safe: index] ?? .idle, time: now, reduceMotion: reduceMotion)
+                CodexAvatar.draw(pose, in: NSRect(x: textX, y: rect.midY - size / 2, width: size, height: size))
             } else if index < states.count, states[index] == .idle {
                 // Resting: a pale, still, sleeping Claude keeps the titles in line;
                 // a boop wakes it up for a spin.
@@ -401,7 +387,7 @@ final class ChromeTabStrip: NSView {
                 .foregroundColor: isActive ? OpusTheme.cream(0.95) : OpusTheme.cream(0.55),
                 .paragraphStyle: para,
             ]
-            let title = titles[index].isEmpty ? "Claude" : titles[index]
+            let title = tabTitle(index)
             let textHeight = ceil(Self.titleFont.ascender - Self.titleFont.descender)
             let textRect = NSRect(x: textX, y: rect.midY - textHeight / 2, width: rect.maxX - 10 - textX, height: textHeight)
             // An animation frame only dirties the avatars: leave the titles be.
@@ -519,7 +505,7 @@ extension ChromeTabStrip: NSViewToolTipOwner {
         guard let data else { return "Nouvel onglet (Cmd+T)\nOnglet Code Mode : Option+Cmd+T, Option-clic ou clic droit\nCodex: Shift+Cmd+T" }
         let index = Int(bitPattern: data) - 1
         guard titles.indices.contains(index) else { return "" }
-        var base = Self.toolTip(index: index, title: titles[index].isEmpty ? "Claude" : titles[index])
+        var base = Self.toolTip(index: index, title: tabTitle(index))
         if codeModes[safe: index] == true { base += "\n" + Self.codeModeNote }
         guard let line = stateLine(forTab: index) else { return base }
         return base + "\n" + line
@@ -572,7 +558,7 @@ extension ChromeTabStrip {
     /// "Title, Claude travaille depuis 4 min", or the title alone at rest.
     func accessibilityLabel(forTab index: Int) -> String? {
         guard titles.indices.contains(index) else { return nil }
-        let title = (codeModes[safe: index] == true ? "Code Mode, " : "") + (titles[index].isEmpty ? "Claude" : titles[index])
+        let title = (codeModes[safe: index] == true ? "Code Mode, " : "") + tabTitle(index)
         guard let line = stateLine(forTab: index) else { return title }
         return "\(title), \(line)"
     }

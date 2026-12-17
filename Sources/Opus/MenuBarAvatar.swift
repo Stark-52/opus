@@ -1,9 +1,3 @@
-// MenuBarAvatar: Claude in the menu bar. It shows the strongest state across
-// every tab of every window (ClaudeAvatar.strongest), so a glance from any
-// app says whether Claude is working, waiting for you, or done. Resting, it
-// is a template image that follows the menu bar's own color. A click shows
-// Opus; Cmd-drag it out of the menu bar to remove it.
-
 import AppKit
 
 final class MenuBarAvatar {
@@ -16,12 +10,15 @@ final class MenuBarAvatar {
         var states: [PaneActivity]
         var focus: (Int) -> Void
         var titles: [String] = []
+        var codex: [Bool] = []
+        func isCodex(_ index: Int) -> Bool { codex.indices.contains(index) && codex[index] }
         /// What Claude does in a tab and for how long, read when the menu opens.
         var describe: (Int) -> String? = { _ in nil }
     }
 
     private var item: NSStatusItem?
     private var reports: [Report] = []
+    private(set) var showsCodex = false
     private(set) var activity: PaneActivity = .idle
     /// The week's usage in percent, for heavy lids and the tooltip.
     private var weekPercent: Double?
@@ -124,7 +121,9 @@ final class MenuBarAvatar {
     private func tabToShow() -> (Report, Int)? {
         for wanted in [PaneActivity.needsInput, .done] {
             for report in reports where report.source != nil {
-                if let index = report.states.firstIndex(of: wanted) { return (report, index) }
+                if let index = report.states.indices.first(where: {
+                    report.states[$0] == wanted && (wanted != activity || report.isCodex($0) == showsCodex)
+                }) { return (report, index) }
             }
         }
         return nil
@@ -149,12 +148,17 @@ final class MenuBarAvatar {
         for report in reports where report.source != nil {
             for (index, state) in report.states.enumerated() {
                 let title = report.titles.indices.contains(index) ? report.titles[index] : ""
-                let line = Self.menuLine(title: title, state: report.describe(index))
+                let line = Self.menuLine(title: title.isEmpty && report.isCodex(index) ? "Codex" : title,
+                                         state: report.describe(index))
                 let entry = NSMenuItem(title: line, action: #selector(ClickTarget.fire), keyEquivalent: "")
-                let pose = state == .idle ? ClaudeAvatar.Pose(eyes: .closed, asleep: true)
-                    : (ClaudeAvatar.pose(state, time: 0.3) ?? ClaudeAvatar.Pose())
-                entry.image = ClaudeAvatar.image(pose, color: OpusTheme.activityColor(state) ?? OpusTheme.cream(0.5),
-                                                 size: 18, shadow: lightBar)
+                if report.isCodex(index) {
+                    entry.image = CodexAvatar.image(CodexAvatar.pose(state, time: 0), size: 18)
+                } else {
+                    let pose = state == .idle ? ClaudeAvatar.Pose(eyes: .closed, asleep: true)
+                        : (ClaudeAvatar.pose(state, time: 0.3) ?? ClaudeAvatar.Pose())
+                    entry.image = ClaudeAvatar.image(pose, color: OpusTheme.activityColor(state) ?? OpusTheme.cream(0.5),
+                                                     size: 18, shadow: lightBar)
+                }
                 let target = ClickTarget()
                 target.action = { [weak self] in
                     self?.reveal()
@@ -169,7 +173,7 @@ final class MenuBarAvatar {
             menu.addItem(NSMenuItem(title: "Aucun onglet", action: nil, keyEquivalent: ""))
         }
         menu.addItem(.separator())
-        let animate = NSMenuItem(title: "Animer Claude", action: #selector(ClickTarget.fire), keyEquivalent: "")
+        let animate = NSMenuItem(title: "Animer les avatars", action: #selector(ClickTarget.fire), keyEquivalent: "")
         animate.state = OpusPreferences.shared.avatarAnimated ? .on : .off
         let toggle = ClickTarget()
         toggle.action = { OpusPreferences.shared.avatarAnimated.toggle() }
@@ -187,10 +191,10 @@ final class MenuBarAvatar {
 
     /// `source`'s tabs, one state each, and how to bring one of them up;
     /// a source that goes away stops counting.
-    func report(_ states: [PaneActivity], from source: AnyObject, titles: [String] = [],
+    func report(_ states: [PaneActivity], from source: AnyObject, titles: [String] = [], codex: [Bool] = [],
                 describe: @escaping (Int) -> String? = { _ in nil }, focus: @escaping (Int) -> Void) {
         reports.removeAll { $0.source === source }
-        reports.append(Report(source: source, states: states, focus: focus, titles: titles, describe: describe))
+        reports.append(Report(source: source, states: states, focus: focus, titles: titles, codex: codex, describe: describe))
         refresh()
     }
 
@@ -208,18 +212,23 @@ final class MenuBarAvatar {
         updateTimer()
     }
 
-    /// Drops the reports of sources that went away, so a closed window does
-    /// not leave the avatar working forever, and recomputes the state.
+    static func winner(_ tabs: [(PaneActivity, Bool)]) -> (activity: PaneActivity, codex: Bool) {
+        let strongest = ClaudeAvatar.strongest(tabs.map { $0.0 })
+        // A tie must not swap the character on every background refresh.
+        return (strongest, !tabs.isEmpty && !tabs.contains { $0.0 == strongest && !$0.1 })
+    }
+
     private func refresh() {
         reports.removeAll { $0.source == nil }
-        let all = reports.flatMap(\.states)
-        let next = ClaudeAvatar.strongest(all)
-        let waitingNow = all.filter { $0 == .needsInput }.count
+        let all = reports.flatMap { report in report.states.indices.map { (report.states[$0], report.isCodex($0)) } }
+        let (next, codex) = Self.winner(all)
+        let waitingNow = all.filter { $0.0 == .needsInput }.count
         if waitingNow != waiting {
             waiting = waitingNow
             render()
         }
-        guard next != activity else { return }
+        guard next != activity || showsCodex != codex else { return }
+        showsCodex = codex
         if activity == .working, next == .done {
             let day = Calendar.current.ordinality(of: .day, in: .era, for: Date()) ?? 0
             finished = finished.day == day ? (day, finished.count + 1) : (day, 1)
@@ -258,7 +267,9 @@ final class MenuBarAvatar {
             updateTimer()
         }
         let celebration = celebrationStart.flatMap { ClaudeAvatar.celebrating(elapsed: now - $0) }
-        if let color = OpusTheme.activityColor(activity),
+        if showsCodex {
+            button.image = CodexAvatar.image(CodexAvatar.pose(activity, time: now, reduceMotion: reduceMotion), size: Self.size)
+        } else if let color = OpusTheme.activityColor(activity),
            let pose = celebration ?? ClaudeAvatar.pose(activity, time: now, reduceMotion: reduceMotion) {
             var shown = ClaudeAvatar.tired(pose, weekPercent: weekPercent)
             if celebration != nil, heartsThisTime { shown.eyes = .hearts }
@@ -278,8 +289,8 @@ final class MenuBarAvatar {
         let badge = Self.badge(waiting)
         if button.title != badge { button.title = badge }
         let today = Calendar.current.ordinality(of: .day, in: .era, for: Date()) ?? 0
-        let tip = Self.toolTip(activity, weekPercent: weekPercent, waiting: waiting,
-                               finished: finished.day == today ? finished.count : 0)
+        let tip = Self.toolTip(activity, weekPercent: showsCodex ? nil : weekPercent, waiting: waiting,
+                               finished: finished.day == today ? finished.count : 0, codex: showsCodex)
         if button.toolTip != tip {
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
@@ -291,19 +302,19 @@ final class MenuBarAvatar {
         waiting >= 2 ? "\(waiting)" : ""
     }
 
-    static func toolTip(_ activity: PaneActivity, weekPercent: Double? = nil, waiting: Int = 0, finished: Int = 0) -> String {
-        let base = stateToolTip(activity, weekPercent: weekPercent, waiting: waiting)
+    static func toolTip(_ activity: PaneActivity, weekPercent: Double? = nil, waiting: Int = 0, finished: Int = 0, codex: Bool = false) -> String {
+        let base = stateToolTip(activity, weekPercent: codex ? nil : weekPercent, waiting: waiting, name: codex ? "Codex" : "Claude")
         guard finished > 0 else { return base }
         return base + "\n" + (finished == 1 ? "1 tâche finie aujourd'hui" : "\(finished) tâches finies aujourd'hui")
     }
 
-    private static func stateToolTip(_ activity: PaneActivity, weekPercent: Double?, waiting: Int) -> String {
+    private static func stateToolTip(_ activity: PaneActivity, weekPercent: Double?, waiting: Int, name: String) -> String {
         let state: String
         switch activity {
-        case .idle: state = "Claude se repose"
-        case .working: state = "Claude travaille"
-        case .needsInput: state = waiting >= 2 ? "\(waiting) sessions t'attendent" : "Claude attend ta réponse"
-        case .done: state = "Claude a fini"
+        case .idle: state = "\(name) se repose"
+        case .working: state = "\(name) travaille"
+        case .needsInput: state = waiting >= 2 ? "\(waiting) sessions t'attendent" : "\(name) attend ta réponse"
+        case .done: state = "\(name) a fini"
         }
         guard let weekPercent else { return state }
         let week = "semaine \(Int(weekPercent.rounded()))\u{00A0}%"

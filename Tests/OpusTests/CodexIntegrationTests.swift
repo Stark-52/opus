@@ -64,7 +64,7 @@ final class CodexIntegrationTests: XCTestCase {
 
     func testLiveCodexBridge() throws {
         guard ProcessInfo.processInfo.environment["OPUS_CODEX_E2E"] == "1" else {
-            throw XCTSkip("Set OPUS_CODEX_E2E=1 to run two live Codex turns in a trusted working directory.")
+            throw XCTSkip("Set OPUS_CODEX_E2E=1 to run three live Codex turns in a trusted working directory.")
         }
         // swift test runs from the package root, which Codex may not trust yet:
         // an untrusted folder stops the TUI on its trust prompt before any turn.
@@ -110,5 +110,40 @@ final class CodexIntegrationTests: XCTestCase {
             follow.fulfill()
         }
         wait(for: [follow], timeout: 120)
+
+        let started = expectation(description: "The long turn started")
+        let original = expectation(description: "Original caller received BLUE")
+        let steering = expectation(description: "Steering caller received BLUE")
+        bridge.onActivity = {
+            if bridge.activity == .working {
+                bridge.onActivity = nil
+                started.fulfill()
+            }
+        }
+        defer { bridge.onActivity = nil }
+        func submit(_ text: String) -> Bool {
+            guard terminal.process.running else { return false }
+            TerminalContainerView.submitPrompt(text, bracketed: true) { terminal.process.send(data: $0) }
+            return true
+        }
+        func checkBlue(_ message: BridgeMessage, _ done: XCTestExpectation) {
+            guard message.isFinal else { return }
+            XCTAssertEqual(message.kind, .done, message.message ?? "No steered answer")
+            XCTAssertEqual(message.reply?.trimmingCharacters(in: .whitespacesAndNewlines), "BLUE")
+            done.fulfill()
+        }
+        bridge.request(wait: true, submit: {
+            submit("Run the shell command sleep 12, wait for it to finish, then reply with exactly DONE.")
+        }) { checkBlue($0, original) }
+        wait(for: [started], timeout: 30)
+        let turn = try XCTUnwrap(bridge.rollout.turn)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            bridge.request(wait: true, submit: {
+                guard bridge.rollout.turn == turn else { return false }
+                return submit("Reply with exactly BLUE instead.")
+            }) { checkBlue($0, steering) }
+        }
+        wait(for: [original, steering], timeout: 120)
+        XCTAssertEqual(bridge.rollout.starts, 3)
     }
 }

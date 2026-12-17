@@ -9,7 +9,6 @@
 import AppKit
 
 extension Notification.Name {
-    /// Opus > Animate Claude was switched; hosts restart or stop their frames.
     static let opusAvatarMotionChanged = Notification.Name("com.stark52.opus.avatarMotionChanged")
 }
 

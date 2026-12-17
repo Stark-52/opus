@@ -108,6 +108,7 @@ final class DockAvatar {
     static let shared = DockAvatar()
     /// What the tile shows; nil when it is the plain icon.
     private var shown: PaneActivity?
+    private var codex = false
     private var timer: Timer?
 
     private init() {
@@ -131,12 +132,14 @@ final class DockAvatar {
     /// say so and needs-input otherwise.
     func show(_ wanted: PaneActivity? = nil) {
         let activity: PaneActivity = wanted ?? (MenuBarAvatar.shared.activity == .done ? .done : .needsInput)
-        guard shown != activity else { return }
+        let useCodex = MenuBarAvatar.shared.showsCodex && activity == MenuBarAvatar.shared.activity
+        guard shown != activity || useCodex != codex else { return }
+        codex = useCodex
         timer?.invalidate()
         timer = nil
         shown = activity
         let tile = NSApp.dockTile
-        tile.contentView = DockAvatarView(frame: NSRect(origin: .zero, size: tile.size), activity: activity)
+        tile.contentView = DockAvatarView(frame: NSRect(origin: .zero, size: tile.size), activity: activity, codex: codex)
         tile.display()
         guard ClaudeAvatar.motionAllowed else { return }
         // Every Dock frame crosses to the Dock process: a minute of slow
@@ -160,16 +163,17 @@ final class DockAvatar {
         self.timer = timer
     }
 
-    /// The tabs changed state: a tile already up follows them, since the
-    /// bell can ring before the hook that says Claude has finished.
-    /// Only between the two states a bell means: a tab starting work or a
-    /// closed tab leaves the tile as it is.
     func follow() {
-        guard shown != nil else { return }
-        switch MenuBarAvatar.shared.activity {
-        case .done: show(.done)
-        case .needsInput: show(.needsInput)
-        case .working, .idle: break
+        let menu = MenuBarAvatar.shared
+        // Codex has no Claude bell. Its rollout can raise the tile without
+        // generating a misleading Claude notification.
+        if menu.showsCodex, menu.activity == .needsInput || menu.activity == .done {
+            if shown != nil || (OpusPreferences.shared.notifyOnBell && !ClaudeAttention.shared.isUserLookingAtOpus()) {
+                show(menu.activity)
+            }
+        } else if shown != nil {
+            if menu.activity == .done || menu.activity == .needsInput { show(menu.activity) }
+            else if codex { hide() }
         }
     }
 
@@ -185,12 +189,14 @@ final class DockAvatar {
 
 final class DockAvatarView: NSView {
     private let activity: PaneActivity
+    private let codex: Bool
     /// When the tile went up: a done tile celebrates from there.
     private let shownAt = ProcessInfo.processInfo.systemUptime
     /// Waited past its minute of hopping: it has nodded off.
     var dozing = false
 
-    init(frame: NSRect, activity: PaneActivity) {
+    init(frame: NSRect, activity: PaneActivity, codex: Bool = false) {
+        self.codex = codex
         self.activity = activity
         super.init(frame: frame)
     }
@@ -213,6 +219,11 @@ final class DockAvatarView: NSView {
         let spot = NSRect(x: bounds.maxX - side, y: bounds.minY + bounds.height * 0.02, width: side, height: side)
         OpusTheme.panelBackground.setFill()
         NSBezierPath(ovalIn: spot.insetBy(dx: side * 0.04, dy: side * 0.04)).fill()
-        ClaudeAvatar.draw(pose, color: color, in: ClaudeAvatar.fittedRect(in: spot.insetBy(dx: side * 0.04, dy: side * 0.04)))
+        let area = spot.insetBy(dx: side * 0.04, dy: side * 0.04)
+        if codex {
+            CodexAvatar.draw(CodexAvatar.pose(activity, time: now, reduceMotion: still || dozing), in: area)
+        } else {
+            ClaudeAvatar.draw(pose, color: color, in: ClaudeAvatar.fittedRect(in: area))
+        }
     }
 }

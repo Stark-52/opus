@@ -132,3 +132,66 @@ final class CodexRolloutLocatorTests: XCTestCase {
         XCTAssertEqual(a.find(now: start), first)
     }
 }
+
+extension CodexRolloutLocatorTests {
+    func testInteractiveClaimsTheFirstFreeTUIFileInItsWorkspace() throws {
+        let first = CodexRolloutLocator(directory: root.path, start: start, root: root)
+        let second = CodexRolloutLocator(directory: root.path, start: start, root: root)
+        _ = try fixture("old", delay: -1)
+        _ = try fixture("wrong directory", cwd: "/tmp", delay: 0.1)
+        _ = try fixture("wrong client", originator: "other", delay: 0.2)
+        let later = try fixture(nil, delay: 1.1)
+        let earlier = try fixture(nil, delay: 0.6)
+        XCTAssertEqual(first.find(now: start), earlier)
+        XCTAssertEqual(second.find(now: start), later)
+        XCTAssertEqual(first.find(now: start), earlier)
+    }
+
+    func testManualSearchCannotStealADelegationThatHasNotPolledYet() throws {
+        let manual = CodexRolloutLocator(directory: root.path, start: start, root: root)
+        let delegated = locator("first")
+        let file = try fixture("first")
+        XCTAssertNil(manual.find(now: start))
+        XCTAssertEqual(delegated.find(now: start), file)
+        let other = try fixture(nil)
+        XCTAssertEqual(manual.find(now: start), other)
+    }
+
+    func testExplicitResumeFindsAnOldFileInAnotherDirectoryWithoutReplayingIt() throws {
+        let file = try fixture("past", cwd: "/tmp", delay: -86400, answer: "old")
+        let id = try XCTUnwrap(UUID(uuidString: String(file.deletingPathExtension().lastPathComponent.suffix(36))))
+        let resumed = CodexRolloutLocator(directory: root.path, resume: id, start: start, root: root)
+        XCTAssertEqual(resumed.find(now: start)?.resolvingSymlinksInPath(), file.resolvingSymlinksInPath())
+        var cursor = CodexRollout(resumedAt: start)
+        try cursor.read(file)
+        XCTAssertEqual(cursor.activity, .idle)
+        try appendTurn(file, delay: 1)
+        try cursor.read(file)
+        XCTAssertEqual(cursor.activity, .working)
+        XCTAssertEqual(cursor.turn, "resumed")
+    }
+
+    private func appendTurn(_ file: URL, delay: Double) throws {
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        let date = ISO8601DateFormatter().string(from: start.addingTimeInterval(delay))
+        let event: [String: Any] = ["timestamp": date, "type": "event_msg",
+                                    "payload": ["type": "task_started", "turn_id": "resumed"]]
+        try handle.write(contentsOf: JSONSerialization.data(withJSONObject: event) + Data([10]))
+    }
+
+    func testPickerRequiresANewTurnOnAnOlderUnclaimedThread() throws {
+        let picker = CodexRolloutLocator(directory: root.path, start: start, root: root)
+        let file = try fixture("old", delay: -86400)
+        let fresh = try fixture("new")
+        try appendTurn(fresh, delay: 1)
+        XCTAssertNil(picker.picked(fresh))
+        try appendTurn(file, delay: -30)
+        XCTAssertNil(picker.picked(file))
+        try appendTurn(file, delay: 1)
+        XCTAssertEqual(picker.picked(file), file)
+        let other = CodexRolloutLocator(directory: root.path, start: start, root: root)
+        XCTAssertNil(other.picked(file))
+    }
+}

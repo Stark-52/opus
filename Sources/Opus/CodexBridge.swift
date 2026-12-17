@@ -1,6 +1,3 @@
-// One delegated PTY, one rollout cursor. Only pending requests keep a
-// poll going. An idle tab is caught up from disk before a reply or paste.
-
 import Foundation
 import OpusBridgeKit
 
@@ -9,36 +6,57 @@ final class CodexBridge {
     private let record: (URL, String) -> Void
     private var pollScheduled = false
     private let session: String
-    private let locate: () -> URL?
+    private var locate: () -> URL?
     private var file: URL?
-    private var rollout = CodexRollout()
+    private(set) var rollout: CodexRollout
+    private(set) var activity: PaneActivity = .idle
     private var waiters: [Reply] = []
     private var requests: [(submit: (() -> Bool)?, wait: Bool, reply: Reply)] = []
     private var reading = false
     private var stopped = false
+    private var delegated = false
     private var submitted = Date()
 
-    init(session: String, record: @escaping (URL, String) -> Void = CodexBridge.remember,
+    var onActivity: (() -> Void)?
+
+    func markSeen() {
+        if activity == .done { activity = .idle }
+    }
+
+    private func publish(_ next: PaneActivity) {
+        guard activity != next else { return }
+        activity = next
+        onActivity?()
+    }
+
+    func monitor() { refresh() }
+
+    init(session: String, resumedAt: Date? = nil, record: @escaping (URL, String) -> Void = CodexBridge.remember,
          locate: @escaping () -> URL?) {
+        rollout = CodexRollout(resumedAt: resumedAt)
         self.record = record
         self.session = session
         self.locate = locate
     }
 
     func start(reply: @escaping Reply) {
+        delegated = true
         accept(reply)
         refresh()
     }
 
     /// The submit closure rechecks focus and process identity on the main
-    /// queue, after the file read. Only a completed or aborted turn is idle.
+    /// queue, after the file read.
     func request(wait: Bool, submit: (() -> Bool)? = nil, reply: @escaping Reply) {
         requests.append((submit, wait, reply))
         refresh()
     }
 
     func stop() {
+        guard !stopped else { return }
         stopped = true
+        locate = { nil }
+        publish(.idle)
         finish(BridgeMessage(kind: .error, session: session, message: "Codex session ended."))
     }
 
@@ -72,13 +90,20 @@ final class CodexBridge {
                 self.reading = false
                 guard case .success(let next) = result else {
                     self.finish(BridgeMessage(kind: .error, session: self.session, message: "Cannot read Codex rollout."))
+                    self.schedulePoll()
                     return
                 }
                 if self.file == nil, let current {
                     self.file = current
-                    self.record(current, self.session)
+                    if self.delegated { self.record(current, self.session) }
                 }
+                let changed = self.rollout.activity != next.activity || self.rollout.starts != next.starts
                 self.rollout = next
+                if changed { self.publish(next.activity) }
+                // A manual next prompt can arrive within the same poll.
+                if let end = next.firstEnd, let message = Self.message(end, session: self.session) {
+                    self.answerWaiters(message)
+                }
                 // If the request arrived during a poll, catch up with any
                 // turn that started after the poll read the last line.
                 if !checkingSubmission && self.requests.contains(where: { $0.submit != nil }) {
@@ -90,27 +115,30 @@ final class CodexBridge {
         }
     }
 
+    private func answerWaiters(_ message: BridgeMessage) {
+        let waiting = waiters
+        waiters.removeAll()
+        waiting.forEach { $0(message) }
+    }
+
     private func respond() {
+        defer { schedulePoll() }
         // Startup dialogs and a paste that never submitted have no turn
         // events. Release the waiters and let a later reply catch up.
-        if rollout.awaitingStart, Date().timeIntervalSince(submitted) > 15 {
+        if !waiters.isEmpty || !requests.isEmpty, rollout.awaitingStart, Date().timeIntervalSince(submitted) > 15 {
             finish(BridgeMessage(kind: .needsInput, session: session,
                                  message: "No turn recorded. Check Codex startup, trust and input in the tab."))
             return
         }
         let message = Self.message(rollout.state, session: session)
-        if let message {
-            let waiting = waiters
-            waiters.removeAll()
-            waiting.forEach { $0(message) }
-        }
+        if let message { answerWaiters(message) }
         let pending = requests
         requests.removeAll()
         for request in pending {
             let latest = Self.message(rollout.state, session: session)
             if let submit = request.submit {
-                guard latest != nil, rollout.state != .needsInput else {
-                    request.reply(BridgeMessage(kind: .error, session: session, message: "Codex is not idle."))
+                guard !rollout.awaitingStart, rollout.state != .needsInput else {
+                    request.reply(BridgeMessage(kind: .error, session: session, message: "Codex is starting or waiting for input."))
                     continue
                 }
                 guard submit() else {
@@ -118,8 +146,13 @@ final class CodexBridge {
                                                 message: "Codex tab changed or has keyboard focus."))
                     continue
                 }
-                submitted = Date()
-                rollout.awaitNextTurn()
+                // Steering ends with the turn already running. Resetting its
+                // id here would discard the only completion both callers get.
+                if rollout.state != .working {
+                    submitted = Date()
+                    rollout.awaitNextTurn()
+                    publish(.idle)
+                }
                 accept(request.reply)
             } else if let latest {
                 request.reply(latest)
@@ -129,13 +162,17 @@ final class CodexBridge {
                 request.reply(BridgeMessage(kind: .working, session: session))
             }
         }
-        guard !waiters.isEmpty else { return }
+    }
+
+    private func schedulePoll() {
+        guard !stopped, onActivity != nil || !waiters.isEmpty else { return }
         guard !pollScheduled else { return }
         pollScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+        let delay = waiters.isEmpty && rollout.activity != .working ? 1.0 : 0.4
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.pollScheduled = false
-            guard !self.waiters.isEmpty else { return }
+            guard self.onActivity != nil || !self.waiters.isEmpty else { return }
             self.refresh()
         }
     }

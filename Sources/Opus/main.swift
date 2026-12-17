@@ -52,6 +52,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
     /// the thread id assigned later by the CLI.
     private(set) var sessionId = UUID().uuidString.lowercased()
     private(set) var codex: CodexLaunch?
+    private(set) var codexMonitor: CodexBridge?
     private(set) var runsClaude = false
     private(set) var launchDirectory = ""
 
@@ -86,6 +87,18 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
         launchDirectory = codex?.launchDirectory(default: prefs.workingDirectory) ?? prefs.workingDirectory
         let command: String
         if let codex {
+            let start = Date()
+            let locator: CodexRolloutLocator
+            var resumedAt: Date?
+            if case .resume(let id) = codex {
+                resumedAt = start
+                locator = CodexRolloutLocator(directory: launchDirectory, resume: id, picker: id == nil, start: start)
+            } else {
+                locator = CodexRolloutLocator(directory: launchDirectory, task: pendingPrompt, start: start)
+            }
+            let monitor = CodexBridge(session: sessionId, resumedAt: resumedAt) { locator.find() }
+            monitor.onActivity = { [weak self] in self?.container?.refreshTabBarStates() }
+            codexMonitor = monitor
             command = codex.command(directory: prefs.workingDirectory, prompt: pendingPrompt,
                                     approval: prefs.codexApproval, sandbox: prefs.codexSandbox)
         } else {
@@ -104,10 +117,12 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
             environment: SpawnEnvironment.make(),
             execName: nil
         )
+        if process.shellPid > 0 { codexMonitor?.monitor() }
         if process.shellPid <= 0 {
             NSLog("PrivateTerminalTab: spawn failed (forkpty returned no pid)")
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.codexMonitor?.stop()
                 BridgeCoordinator.shared.sessionEnded(self.sessionId)
                 self.container?.handlePrivateTabTerminated(self)
             }
@@ -117,6 +132,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
     /// Finish bridge requests even if the wrapper goes away before the exit
     /// callback. SIGHUP lets the child clean up its TUI before exiting.
     func terminate() {
+        codexMonitor?.stop()
         BridgeCoordinator.shared.sessionEnded(sessionId)
         if process?.shellPid ?? 0 > 0 { kill(process.shellPid, SIGHUP) }
     }
@@ -128,6 +144,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
     /// both are a genuinely NEW conversation for this pane, so a fresh
     /// sessionId is minted here before `start()` passes it through.
     func restart() {
+        codexMonitor?.stop()
         BridgeCoordinator.shared.sessionEnded(sessionId)
         container?.discardAttachments(self)
         self.process = LocalProcess(delegate: self, dispatchQueue: .main)
@@ -187,6 +204,7 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
             guard let self, self.process === source else { return }
             // Whoever waits on this conversation through the bridge hears now,
             // not at its timeout: the process behind it is gone.
+            self.codexMonitor?.stop()
             BridgeCoordinator.shared.sessionEnded(self.sessionId)
             if self.isRestarting {
                 self.isRestarting = false
@@ -1086,7 +1104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // composeSpawnCommand injects --settings unconditionally for .claude.
         eventSocketServer.start()
         bridgeServer.start()
-        // Claude in the menu bar: the strongest state across every tab.
         MenuBarAvatar.shared.install(onClick: { [weak self] in
             guard let self else { return }
             if self.nativePanel != nil { self.toggleNativePanel() } else { NSApp.activate(ignoringOtherApps: true) }
@@ -1613,9 +1630,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsItem.keyEquivalentModifierMask = [.command]
         appMenu.addItem(settingsItem)
-        appMenu.addItem(NSMenuItem(title: "Show Claude in Menu Bar", action: #selector(toggleMenuBarAvatar(_:)),
+        appMenu.addItem(NSMenuItem(title: "Show Avatars in Menu Bar", action: #selector(toggleMenuBarAvatar(_:)),
                                    keyEquivalent: ""))
-        appMenu.addItem(NSMenuItem(title: "Animate Claude", action: #selector(toggleAvatarAnimation(_:)),
+        appMenu.addItem(NSMenuItem(title: "Animate Avatars", action: #selector(toggleAvatarAnimation(_:)),
                                    keyEquivalent: ""))
 
         appMenu.addItem(NSMenuItem.separator())
@@ -1784,7 +1801,7 @@ app.setActivationPolicy(.regular)
 app.run()
 
 extension AppDelegate: NSMenuItemValidation {
-    /// Ticks "Show Claude in Menu Bar" from the item itself, which Cmd-drag
+    /// Ticks "Show Avatars in Menu Bar" from the item itself, which Cmd-drag
     /// can remove behind the menu's back.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(toggleMenuBarAvatar(_:)) {
