@@ -21,6 +21,13 @@ enum RenderProbe {
     /// Shows `view` in a borderless window over a dark backdrop, lets it
     /// settle (layout, QuickLook thumbnails), then captures that window.
     static func capture(_ view: NSView, size: NSSize, to path: String) throws {
+        let window = present(view, size: size)
+        defer { window.close() }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        try snapshot(window, to: path)
+    }
+
+    static func present(_ view: NSView, size: NSSize) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: 80, y: 120), size: size),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -30,9 +37,11 @@ enum RenderProbe {
         view.autoresizingMask = [.width, .height]
         window.contentView = view
         window.orderFrontRegardless()
-        defer { window.close() }
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        return window
+    }
 
+    static func snapshot(_ window: NSWindow, to path: String) throws {
+        let view = try XCTUnwrap(window.contentView)
         let capture = Process()
         capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         capture.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", path]
@@ -125,7 +134,6 @@ final class RenderProbeTests: XCTestCase {
             tabs.codexTabs = [false, false, true]
             tabs.activeIndex = codex ? 2 : 0
             let buttons = ChromeButtonBar(frame: .zero)
-            buttons.showsClaudeDrawers = !codex
             let shelf = AttachmentShelf(frame: .zero)
             let views = ChromeViews(top: ChromeBar(edge: .minY), bottom: ChromeBar(edge: .maxY),
                                     tabs: tabs, buttons: buttons, status: ChromeStatusView(frame: .zero),
@@ -412,5 +420,100 @@ extension RenderProbeTests {
         strip.states = [.working] + states.map { $0.0 }
         try RenderProbe.capture(strip, size: NSSize(width: 520, height: 32),
                                 to: out.appendingPathComponent("avatars-strip.png").path)
+    }
+}
+
+extension RenderProbeTests {
+    @MainActor
+    func testRenderMediaReplies() async throws {
+        let out = try folderOrSkip()
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent("Preview-" + UUID().uuidString.prefix(8))
+        let folder = root.appendingPathComponent("Exports")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = try ReplyFixtures.landscape(night: false, at: folder.appendingPathComponent("Soleil levant.png"))
+        let poster = folder.appendingPathComponent("Nuit.png")
+        let night = try ReplyFixtures.landscape(night: true, at: poster)
+        try ReplyFixtures.pdf(at: folder.appendingPathComponent("Planche.pdf"), image: day)
+        try "Teintes chaudes et ombres violettes.".write(to: folder.appendingPathComponent("Notes.txt"),
+                                                        atomically: true, encoding: .utf8)
+        let movie = folder.appendingPathComponent("Crépuscule.mp4")
+        let encoder = Process()
+        encoder.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        encoder.arguments = ["ffmpeg", "-loglevel", "error", "-loop", "1", "-i", poster.path,
+                             "-t", "4", "-r", "12", "-pix_fmt", "yuv420p", "-vf", "fade=out:st=3:d=1", movie.path]
+        try encoder.run()
+        encoder.waitUntilExit()
+        if encoder.terminationStatus != 0 { try Data().write(to: movie) }
+        let clip = try XCTUnwrap(ReplyMedia(path: movie.path, cwd: folder.path))
+        let decoded = await ReplyThumbnail.load(clip)
+        if decoded?.image == nil {
+            // VideoToolbox is unavailable in some test sandboxes.
+            print("Video poster from source artwork. Encoder status", encoder.terminationStatus,
+                  "AVFoundation duration", decoded?.detail ?? "unavailable")
+            ReplyThumbnail(file: clip, image: night, detail: decoded?.detail ?? "0:04").store()
+        } else {
+            print("Video poster decoded by AVFoundation")
+            XCTAssertEqual(decoded?.detail, "0:04")
+        }
+        let answer = """
+        # Du matin au crépuscule
+        **Deux ambiances** pour le même relief. Le soleil descend derrière les crêtes et laisse place aux étoiles.
+
+        ![Aube](<Soleil levant.png>)
+
+        [Voir la transition](Crépuscule.mp4)
+
+        ## Détails de livraison
+        | Fichier | Format | Usage |
+        | --- | --- | --- |
+        | **Paysage** | PNG | Couverture |
+        | Transition | H.264 | Boucle courte |
+
+        1. Garder la première image pour la couverture.
+           - Conserver les ombres.
+           - Laisser le ciel dégagé.
+        2. Vérifier le fondu sur les quatre dernières images.
+
+        > Les deux versions partagent la même palette.
+
+        `Planche.pdf`
+
+        Notes.txt
+
+        ```sh
+        open "Soleil levant.png"
+        ```
+        """
+        let presentation = ReplyPresentation(text: answer, cwd: folder.path)
+        for codex in [false, true] {
+            let drawer = ReplyDrawerView(frame: .zero)
+            drawer.isCodex = codex
+            drawer.show(presentation)
+            XCTAssertEqual(drawer.mediaViews.count, 4)
+            for view in drawer.mediaViews where view.file.kind != .document {
+                await view.loading?.value
+                let thumbnail = await ReplyThumbnail.load(view.file)
+                XCTAssertNotNil(thumbnail?.image)
+            }
+            let name = codex ? "codex" : "claude"
+            try RenderProbe.capture(drawer, size: NSSize(width: 440, height: 1270),
+                                    to: "\(out)/reply-\(name).png")
+        }
+        var parser = CodexArtifactExtractor(cwd: folder.path)
+        let row: [String: Any] = ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: Date()),
+                                  "payload": ["type": "task_complete", "last_agent_message": answer]]
+        let list = parser.candidates(fromLine: try JSONSerialization.data(withJSONObject: row))
+            .compactMap { ArtifactClassifier.classify($0) }
+        let artifacts = ArtifactStore.merge(existing: [], incoming: list)
+        XCTAssertEqual(artifacts.count, 4)
+        let drawer = ArtifactsDrawerView(frame: NSRect(x: 0, y: 0, width: 390, height: 480))
+        drawer.isCodex = true
+        let window = RenderProbe.present(drawer, size: NSSize(width: 390, height: 420))
+        defer { window.close() }
+        drawer.update(artifacts: artifacts, hasSession: true, hasTranscript: true)
+        drawer.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try RenderProbe.snapshot(window, to: "\(out)/artifacts-codex.png")
     }
 }

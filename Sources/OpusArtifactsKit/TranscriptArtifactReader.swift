@@ -30,7 +30,8 @@ public enum TranscriptArtifactReader {
         from offset: UInt64,
         existing: [Artifact],
         fileManager: FileManager = .default,
-        isImage: (String) -> Bool = ArtifactClassifier.defaultIsImage
+        isImage: (String) -> Bool = ArtifactClassifier.defaultIsImage,
+        extract: (Data) -> [ArtifactCandidate] = TranscriptArtifactExtractor.candidates(fromLine:)
     ) -> TranscriptReadResult {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return TranscriptReadResult(artifacts: existing, offset: offset)
@@ -70,7 +71,7 @@ public enum TranscriptArtifactReader {
 
         var incoming: [Artifact] = []
         for line in complete.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
-            for candidate in TranscriptArtifactExtractor.candidates(fromLine: Data(line)) {
+            for candidate in extract(Data(line)) {
                 if let artifact = ArtifactClassifier.classify(
                     candidate, fileManager: fileManager, isImage: isImage) {
                     incoming.append(artifact)
@@ -89,7 +90,7 @@ public enum TranscriptArtifactReader {
     private static func revalidate(_ list: [Artifact], fileManager: FileManager) -> [Artifact] {
         list.filter { artifact in
             guard let path = artifact.resolvedPath else { return true }
-            return fileManager.fileExists(atPath: path)
+            return fileManager.fileExists(atPath: path) && ArtifactClassifier.allowsPreview(path)
         }
     }
 }

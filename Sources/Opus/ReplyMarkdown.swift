@@ -95,11 +95,14 @@ enum ReplyMarkdown {
                 flushParagraph()
                 blocks.append(ReplyBlock(.rule, items: []))
                 index += 1
-            } else if trimmed.hasPrefix("|") {
+            } else if trimmed.hasPrefix("|") || (trimmed.contains("|") && index + 1 < lines.count
+                        && isTableSeparator(lines[index + 1])) {
                 flushParagraph()
                 var rows: [String] = []
-                while index < lines.count, lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("|") {
-                    rows.append(lines[index].trimmingCharacters(in: .whitespaces))
+                while index < lines.count {
+                    let row = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard trimmed.hasPrefix("|") ? row.hasPrefix("|") : row.contains("|") else { break }
+                    rows.append(row)
                     index += 1
                 }
                 blocks.append(ReplyBlock(.table, items: rows))
@@ -184,15 +187,31 @@ enum ReplyMarkdown {
         }
     }
 
-    /// A table's cells as written (inline markdown kept), row by row, the
-    /// `|---|` row gone.
+    private static func isTableSeparator(_ line: String) -> Bool {
+        line.contains("|") && line.contains("-") && line.allSatisfy { "|:- ".contains($0) }
+    }
+
     static func tableCells(_ rows: [String]) -> [[String]] {
-        rows.map { row in
-            row.trimmingCharacters(in: CharacterSet(charactersIn: "| "))
-                .components(separatedBy: "|")
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-        }.filter { row in
-            !row.allSatisfy { $0.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil }
+        rows.filter { !isTableSeparator($0) }.map { row in
+            var body = row.trimmingCharacters(in: .whitespaces)
+            if body.first == "|" { body.removeFirst() }
+            if body.last == "|" && !body.hasSuffix("\\|") { body.removeLast() }
+            var cells: [String] = []
+            var cell = ""
+            var code = false
+            for character in body {
+                if character == "|", cell.last == "\\" {
+                    cell.removeLast()
+                    cell.append(character)
+                } else if character == "|", !code {
+                    cells.append(cell.trimmingCharacters(in: .whitespaces))
+                    cell = ""
+                } else {
+                    if character == "`" { code.toggle() }
+                    cell.append(character)
+                }
+            }
+            return cells + [cell.trimmingCharacters(in: .whitespaces)]
         }
     }
 

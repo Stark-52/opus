@@ -20,18 +20,20 @@ enum ReplyReader {
     /// an answer, the whole file has been read, or `maxBudget` is reached.
     /// `readTail` returns the last `budget` bytes, or fewer for a smaller file.
     static func lastReply(startBudget: Int = tailBudgetBytes, maxBudget: Int = maxTailBudgetBytes,
-                          readTail: (Int) -> Data?) -> String? {
+                          directory: (String) -> Void = { _ in }, readTail: (Int) -> Data?) -> String? {
         var budget = startBudget
         while let tail = readTail(budget) {
-            if let reply = lastReply(fromTranscriptTail: tail) { return reply }
+            if let reply = lastReply(fromTranscriptTail: tail, directory: directory) { return reply }
             guard tail.count >= budget, budget < maxBudget else { return nil }
             budget = min(budget * 4, maxBudget)
         }
         return nil
     }
 
-    static func lastReply(fromTranscriptTail data: Data) -> String? {
+    static func lastReply(fromTranscriptTail data: Data, directory: (String) -> Void = { _ in }) -> String? {
         var previous: String?
+        var previousDirectory: String?
+        var cwd: String?
         var sinceLastTool: [String] = []
 
         for line in data.split(separator: UInt8(ascii: "\n")) {
@@ -45,7 +47,10 @@ enum ReplyReader {
                 if Self.isToolResult(message["content"]) {
                     sinceLastTool = []
                 } else {
-                    if let reply = Self.reply(sinceLastTool) { previous = reply }
+                    if let reply = Self.reply(sinceLastTool) {
+                        previous = reply
+                        previousDirectory = cwd
+                    }
                     sinceLastTool = []
                 }
             case "assistant":
@@ -54,12 +59,15 @@ enum ReplyReader {
                 if Self.isToolUse(message["content"]) {
                     sinceLastTool = []
                 } else {
-                    sinceLastTool += Self.texts(message["content"])
+                    let texts = Self.texts(message["content"])
+                    if !texts.isEmpty { cwd = record["cwd"] as? String }
+                    sinceLastTool += texts
                 }
             default:
                 continue
             }
         }
+        if let path = sinceLastTool.isEmpty ? previousDirectory : cwd, path.hasPrefix("/") { directory(path) }
         return Self.reply(sinceLastTool) ?? previous
     }
 

@@ -1,18 +1,3 @@
-// ReplyDrawerView: the Cmd+Shift+C slide-in panel, Claude's latest answer,
-// formatted, with a copy button on every block.
-//
-// The terminal hard-wraps a reply at its width and indents it, so text
-// selected there pastes with line breaks and spaces in the wrong places.
-// This drawer reads the answer off the transcript instead (ReplyReader),
-// cuts it into blocks (ReplyMarkdown) and draws each one formatted, with a
-// copy button that shows on hover: a paragraph or a list copies with its
-// formatting and as plain text alongside (ReplyClipboard), a code block as
-// its code, a heading as its whole section. "Tout copier" takes the whole
-// answer. Text stays selectable for the odd phrase.
-//
-// A dumb view like the other drawers: the container finds the active
-// session, reads off the main queue and hands the text to `reply`.
-
 import AppKit
 import OpusArtifactsKit
 
@@ -22,20 +7,39 @@ final class ReplyDrawerView: NSView {
     /// Where the copy buttons write. Tests swap in a pasteboard of their own.
     static var pasteboard: NSPasteboard = .general
 
-    /// The answer as Claude wrote it, or nil when the session has none yet.
-    /// The same text again (every refresh tick while nothing changes) keeps
-    /// the drawer as it is: scroll position, hover and the "copied" tick.
-    var reply: String? {
+    var onPreview: ((URL) -> Void)?
+    var onDismiss: (() -> Void)?
+    var isCodex = false {
         didSet {
-            guard reply != oldValue else { return }
-            blocks = reply.map(ReplyMarkdown.blocks) ?? []
-            rebuild()
+            guard oldValue != isCodex else { return }
+            header.stringValue = isCodex ? "Réponse · Codex" : "Réponse · Claude"
+            emptyAvatar.isHidden = isCodex || !blocks.isEmpty
         }
     }
 
-    private var blocks: [ReplyBlock] = []
+    private(set) var presentation = ReplyPresentation(text: nil)
+    // Copying the terminal's hard wraps or a preview's caption would lose the original prose and paths.
+    private var blocks: [ReplyBlock] { presentation.blocks }
+    var reply: String? {
+        get { presentation.text }
+        set { show(ReplyPresentation(text: newValue)) }
+    }
 
-    private let header = NSTextField(labelWithString: "Réponse")
+    func show(_ next: ReplyPresentation) {
+        guard next.text != presentation.text || next.cwd != presentation.cwd else { return }
+        stopMedia()
+        presentation = next
+        rebuild()
+    }
+
+    var mediaViews: [ReplyMediaView] { stack.arrangedSubviews.compactMap { $0 as? ReplyMediaView } }
+
+    func stopMedia() {
+        for card in mediaViews { card.stop() }
+        onDismiss?()
+    }
+
+    private let header = NSTextField(labelWithString: "Réponse · Claude")
     private let copyAllButton = CopyButton(title: "Tout copier")
     private let emptyLabel = NSTextField(labelWithString: "Pas encore de réponse dans cette session")
     /// Claude pondering its first reply, above `emptyLabel`.
@@ -132,21 +136,30 @@ final class ReplyDrawerView: NSView {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let isEmpty = blocks.isEmpty
         emptyLabel.isHidden = !isEmpty
-        emptyAvatar.isHidden = !isEmpty
+        emptyAvatar.isHidden = isCodex || !isEmpty
         scrollView.isHidden = isEmpty
         copyAllButton.isHidden = isEmpty
 
-        for (index, block) in blocks.enumerated() {
-            let row = BlockRow(block: block) { [weak self] in
-                guard let self else { return [] }
-                return ReplyMarkdown.section(startingAt: index, in: self.blocks)
+        for entry in presentation.rows {
+            let row: NSView
+            switch entry {
+            case .text(let block, let index):
+                if case .heading = block.kind, let previous = stack.arrangedSubviews.last {
+                    stack.setCustomSpacing(18, after: previous)
+                }
+                row = BlockRow(block: block) { [weak self] in
+                    guard let self else { return [] }
+                    return ReplyMarkdown.section(startingAt: index, in: self.blocks)
+                }
+            case .media(let file):
+                let card = ReplyMediaView(file)
+                card.onPreview = { [weak self] url in self?.onPreview?(url) }
+                card.onPlay = { [weak self] in self?.stopMedia() }
+                row = card
             }
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor,
                                        constant: -2 * OpusTheme.insetPanel).isActive = true
-            if case .heading = block.kind, index > 0, let previous = stack.arrangedSubviews.dropLast().last {
-                stack.setCustomSpacing(18, after: previous)
-            }
         }
         // A new answer starts at its top, not wherever the last one was left.
         documentView.scroll(.zero)
@@ -164,7 +177,7 @@ private final class BlockRow: NSView {
 
     init(block: ReplyBlock, copyBlocks: @escaping () -> [ReplyBlock]) {
         self.block = block
-        label = NSTextField(labelWithAttributedString: ReplyRendering.text(for: block))
+        label = block.kind == .table ? NSTextField() : NSTextField(labelWithAttributedString: ReplyRendering.text(for: block))
         label.isSelectable = true
         label.allowsEditingTextAttributes = true
         label.lineBreakMode = .byWordWrapping
@@ -239,7 +252,8 @@ private final class BlockRow: NSView {
 
 /// A borderless "copy" glyph (with an optional title) that turns into a
 /// tick for a moment after copying, so a click visibly did something.
-private final class CopyButton: NSButton {
+final class CopyButton: NSButton {
+    var fileURL: URL?
     /// The blocks a click copies (ReplyClipboard says in what form).
     var onCopy: (() -> [ReplyBlock])?
     private let restingTitle: String?
@@ -273,7 +287,14 @@ private final class CopyButton: NSButton {
     }
 
     @objc private func copyNow() {
-        guard let blocks = onCopy?(), ReplyClipboard.write(blocks, to: ReplyDrawerView.pasteboard) else { return }
+        let board = ReplyDrawerView.pasteboard
+        if let fileURL {
+            guard ArtifactClassifier.allowsPreview(fileURL.path) else { return }
+            board.clearContents()
+            guard board.writeObjects([fileURL as NSURL]) else { return }
+        } else {
+            guard let blocks = onCopy?(), ReplyClipboard.write(blocks, to: board) else { return }
+        }
         show(copied: true)
         resetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.show(copied: false) }
@@ -289,36 +310,26 @@ private final class FlippedView: NSView {
 // MARK: - Rendering
 
 enum ReplyRendering {
-    static let body = NSFont.systemFont(ofSize: 12)
+    static let body = NSFont.systemFont(ofSize: 13)
     static let mono = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
     static func text(for block: ReplyBlock) -> NSAttributedString {
         switch block.kind {
         case .heading(let level):
-            let size: CGFloat = level <= 2 ? 14 : 12.5
+            let size: CGFloat = level == 1 ? 18 : (level == 2 ? 16 : 14)
             return inline(block.items.first ?? "", font: .systemFont(ofSize: size, weight: .semibold),
                           color: OpusTheme.cream(0.95))
         case .paragraph:
             return inline(block.items.first ?? "", font: body, color: OpusTheme.cream(0.85))
         case .quote:
             return inline(block.items.first ?? "", font: body, color: OpusTheme.cream(0.65))
-        case .list(let ordered):
-            return list(block, ordered: ordered)
+        case .list:
+            return list(block)
         case .code:
             return NSAttributedString(string: block.items.joined(separator: "\n"),
                                       attributes: [.font: mono, .foregroundColor: OpusTheme.cream(0.9)])
         case .table:
-            // Header row brighter than the body, columns aligned in the
-            // monospaced font; the copy keeps the markdown as written.
-            let rows = ReplyMarkdown.alignedTable(block.items)
-            let text = NSMutableAttributedString()
-            for (index, row) in rows.enumerated() {
-                text.append(NSAttributedString(string: row + (index < rows.count - 1 ? "\n" : ""), attributes: [
-                    .font: index == 0 ? NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold) : mono,
-                    .foregroundColor: OpusTheme.cream(index == 0 ? 0.95 : 0.8),
-                ]))
-            }
-            return text
+            return NSAttributedString(string: block.copyText)
         case .rule:
             return NSAttributedString(string: "")
         }
@@ -328,7 +339,9 @@ enum ReplyRendering {
     /// left; everything else is the label alone.
     static func container(for block: ReplyBlock, around label: NSTextField) -> NSView {
         switch block.kind {
-        case .code, .table:
+        case .table:
+            return ReplyTable(rows: ReplyMarkdown.tableCells(block.items))
+        case .code:
             let plate = NSView()
             plate.wantsLayer = true
             plate.layer?.backgroundColor = OpusTheme.fieldBackground.cgColor
@@ -384,7 +397,7 @@ enum ReplyRendering {
 
     /// One line per item, the marker hanging in its own column so wrapped
     /// lines align with the text rather than with the bullet.
-    private static func list(_ block: ReplyBlock, ordered: Bool) -> NSAttributedString {
+    private static func list(_ block: ReplyBlock) -> NSAttributedString {
         let result = NSMutableAttributedString()
         for (index, (marker, item)) in zip(block.markers, block.items).enumerated() {
             let depth = CGFloat(marker.prefix { $0 == " " }.count / 2)
@@ -394,7 +407,9 @@ enum ReplyRendering {
             style.headIndent = indent + 16
             style.tabStops = [NSTextTab(textAlignment: .left, location: indent + 16)]
             style.paragraphSpacing = 3
-            let bullet = ordered ? marker.trimmingCharacters(in: .whitespaces) : "•"
+            style.lineSpacing = 2
+            let token = marker.trimmingCharacters(in: .whitespaces)
+            let bullet = token.first?.isNumber == true ? token : (depth > 0 ? "◦" : "•")
             result.append(NSAttributedString(string: bullet + "\t", attributes: [
                 .font: body, .foregroundColor: OpusTheme.cream(0.5), .paragraphStyle: style,
             ]))
@@ -409,7 +424,11 @@ enum ReplyRendering {
     /// Inline markdown (bold, italic, code, links) as attributed text.
     static func inline(_ markdown: String, font: NSFont, color: NSColor) -> NSAttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        guard let parsed = try? AttributedString(markdown: markdown, options: options) else {
+        let links = markdown.replacingOccurrences(of: #"!\[\]\((https?://[^)]+)\)"#,
+                                                  with: "[$1]($1)", options: .regularExpression)
+            .replacingOccurrences(of: #"!\[([^\]]*)\]\((https?://[^)]+)\)"#,
+                                                  with: "[$1]($2)", options: .regularExpression)
+        guard let parsed = try? AttributedString(markdown: links, options: options) else {
             return ReplyMarkdown.separatingLines(NSAttributedString(string: markdown,
                                                                    attributes: [.font: font, .foregroundColor: color]))
         }
@@ -432,12 +451,80 @@ enum ReplyRendering {
                 }
             }
             var attributes: [NSAttributedString.Key: Any] = [.font: runFont, .foregroundColor: runColor]
-            if let link = run.link {
+            if let link = run.link, let scheme = link.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) {
                 attributes[.link] = link
                 attributes[.foregroundColor] = OpusTheme.cyan
             }
             result.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attributes))
         }
+        for value in TextArtifactScanner.urls(in: result.string) {
+            let range = (result.string as NSString).range(of: value)
+            guard range.location != NSNotFound, let url = URL(string: value),
+                  result.attribute(.link, at: range.location, effectiveRange: nil) == nil else { continue }
+            result.addAttributes([.link: url, .foregroundColor: OpusTheme.cyan], range: range)
+        }
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: result.length))
         return ReplyMarkdown.separatingLines(result)
+    }
+}
+
+private final class ReplyTable: NSView {
+    private let rows: [[NSTextField]]
+    private var height: NSLayoutConstraint!
+    private var stripes: [NSRect] = []
+    override var isFlipped: Bool { true }
+
+    init(rows: [[String]]) {
+        self.rows = rows.enumerated().map { index, cells in
+            cells.map { cell in
+                let field = NSTextField(wrappingLabelWithString: "")
+                field.attributedStringValue = ReplyRendering.inline(
+                    cell, font: .systemFont(ofSize: 12, weight: index == 0 ? .semibold : .regular),
+                    color: OpusTheme.cream(index == 0 ? 0.96 : 0.83))
+                field.isSelectable = true
+                field.allowsEditingTextAttributes = true
+                return field
+            }
+        }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.masksToBounds = true
+        layer?.backgroundColor = OpusTheme.fieldBackground.cgColor
+        height = heightAnchor.constraint(equalToConstant: 1)
+        height.isActive = true
+        self.rows.joined().forEach { addSubview($0) }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let count = max(1, rows.map(\.count).max() ?? 1)
+        let width = bounds.width / CGFloat(count)
+        guard width > 0 else { return }
+        let limit = NSRect(x: 0, y: 0, width: max(1, width - 12), height: 100000)
+        var y: CGFloat = 0
+        stripes = []
+        for (index, cells) in rows.enumerated() {
+            let h = ceil(cells.map { $0.cell?.cellSize(forBounds: limit).height ?? 16 }.max() ?? 16)
+            for (column, field) in cells.enumerated() {
+                field.frame = NSRect(x: CGFloat(column) * width + 6, y: y + 6, width: limit.width, height: h)
+            }
+            if index.isMultiple(of: 2) { stripes.append(NSRect(x: 0, y: y, width: bounds.width, height: h + 12)) }
+            y += h + 12
+        }
+        if height.constant != y { height.constant = y }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for (index, rect) in stripes.enumerated() {
+            OpusTheme.cream(index == 0 ? 0.10 : 0.04).setFill()
+            rect.fill()
+        }
     }
 }

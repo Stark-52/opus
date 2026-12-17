@@ -7,7 +7,8 @@ final class CodexBridge {
     private var pollScheduled = false
     private let session: String
     private var locate: () -> URL?
-    private var file: URL?
+    private(set) var file: URL?
+    var onRolloutChange: (() -> Void)?
     private(set) var rollout: CodexRollout
     private(set) var activity: PaneActivity = .idle
     private var waiters: [Reply] = []
@@ -99,6 +100,7 @@ final class CodexBridge {
                 }
                 let changed = self.rollout.activity != next.activity || self.rollout.starts != next.starts
                 self.rollout = next
+                if cursor.offset != next.offset { self.onRolloutChange?() }
                 if changed { self.publish(next.activity) }
                 // A manual next prompt can arrive within the same poll.
                 if let end = next.firstEnd, let message = Self.message(end, session: self.session) {

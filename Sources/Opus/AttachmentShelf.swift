@@ -1,3 +1,4 @@
+import OpusArtifactsKit
 import AppKit
 import Quartz
 
@@ -260,6 +261,7 @@ extension TerminalContainerView: QLPreviewPanelDataSource {
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURL == nil ? 0 : 1 }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        previewURL as NSURL?
+        guard let url = previewURL, !previewFromReply || ArtifactClassifier.allowsPreview(url.path) else { return nil }
+        return url as NSURL
     }
 }

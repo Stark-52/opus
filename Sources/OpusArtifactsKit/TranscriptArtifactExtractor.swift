@@ -62,17 +62,19 @@ public enum TranscriptArtifactExtractor {
     }()
 
     /// Falls back to the fractionless form, which some entries use.
-    private static func parseTimestamp(_ raw: String) -> Date? {
+    static func parseTimestamp(_ raw: String) -> Date? {
         if let d = isoFormatter.date(from: raw) { return d }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
         return plain.date(from: raw)
     }
 
-    private static func scanText(_ text: String, cwd: String, timestamp: Date?) -> [ArtifactCandidate] {
-        TextArtifactScanner.urls(in: text).map {
+    static func scanText(_ text: String, cwd: String, timestamp: Date?) -> [ArtifactCandidate] {
+        let paths = TextArtifactScanner.paths(in: text)
+        let extra = LocalReference.explicitPaths(in: text).filter { !paths.contains($0) }
+        return TextArtifactScanner.urls(in: text).map {
             ArtifactCandidate(payload: .url($0), cwd: cwd, timestamp: timestamp)
-        } + TextArtifactScanner.paths(in: text).map {
+        } + (paths + extra).map {
             ArtifactCandidate(payload: .path($0), cwd: cwd, timestamp: timestamp)
         }
     }

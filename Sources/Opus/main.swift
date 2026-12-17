@@ -98,6 +98,9 @@ final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDele
             }
             let monitor = CodexBridge(session: sessionId, resumedAt: resumedAt) { locator.find() }
             monitor.onActivity = { [weak self] in self?.container?.refreshTabBarStates() }
+            monitor.onRolloutChange = { [weak self, weak monitor] in
+                if let monitor { self?.container?.codexRolloutChanged(monitor) }
+            }
             codexMonitor = monitor
             command = codex.command(directory: prefs.workingDirectory, prompt: pendingPrompt,
                                     approval: prefs.codexApproval, sandbox: prefs.codexSandbox)

@@ -13,13 +13,6 @@ final class ChromeButtonBar: NSView {
     /// A hairline before the first button, for a bar where the buttons
     /// follow other content (one bottom bar).
     var showsLeadingSeparator = false { didSet { leadingSeparator.isHidden = !showsLeadingSeparator } }
-    var showsClaudeDrawers = true {
-        didSet {
-            copyButton.isHidden = !showsClaudeDrawers
-            artifactsButton.isHidden = !showsClaudeDrawers
-            invalidateIntrinsicContentSize()
-        }
-    }
     var onCopy: (() -> Void)?
     var onArtifacts: (() -> Void)?
     var onKeychain: (() -> Void)?

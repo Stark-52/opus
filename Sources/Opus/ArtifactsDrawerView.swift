@@ -76,6 +76,7 @@ final class ArtifactsDrawerView: NSView {
     private let header = NSTextField(labelWithString: "")
     private let emptyLabel = NSTextField(labelWithString: "No artifacts in this session")
     /// Claude looking around the empty drawer, above `emptyLabel`.
+    var isCodex = false
     private let emptyAvatar = ClaudeAvatarView()
     private let filterField = NSTextField(frame: .zero)
     private let tableView = ArtifactTableView(frame: .zero)
@@ -391,7 +392,7 @@ final class ArtifactsDrawerView: NSView {
         // Chip and text field compose by AND, in either order: a chip that
         // excludes everything stays empty no matter what the text field says.
         visible = ArtifactKindFilter.apply(kindFilter, to: textFiltered)
-        header.stringValue = Self.headerText(artifacts: artifacts)
+        header.stringValue = Self.headerText(artifacts: artifacts) + (isCodex ? " · Codex" : "")
         // Four distinct reasons the list can be empty, four distinct
         // messages. The first version of this shipped with one sentence for
         // all of them and said "No artifacts in this session" for a pane whose
@@ -407,7 +408,7 @@ final class ArtifactsDrawerView: NSView {
             emptyLabel.stringValue = reason.message
         }
         emptyLabel.isHidden = !visible.isEmpty
-        emptyAvatar.isHidden = emptyLabel.isHidden
+        emptyAvatar.isHidden = isCodex || emptyLabel.isHidden
         scrollView.isHidden = visible.isEmpty
 
         // Reload ONLY when the rows actually changed. `reloadData()` throws
@@ -726,7 +727,7 @@ extension ArtifactsDrawerView: QLPreviewPanelDataSource, QLPreviewPanelDelegate 
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        guard let path = selectedArtifact?.resolvedPath else { return nil }
+        guard let path = selectedArtifact?.resolvedPath, ArtifactClassifier.allowsPreview(path) else { return nil }
         return URL(fileURLWithPath: path) as NSURL
     }
 
@@ -961,17 +962,18 @@ final class ArtifactCellView: NSTableCellView {
             ? SecretRedactor.redactCredentialPatterns(artifact.displayDetail)
             : artifact.displayDetail
 
+        thumb.contentTintColor = nil
         guard let path = artifact.resolvedPath else {
             thumb.image = NSWorkspace.shared.icon(for: .url)
             return
         }
-        // Synchronous icon FIRST so the row is never blank, then a real
-        // thumbnail if QuickLook can produce one.
+        guard ArtifactClassifier.allowsPreview(path) else { thumb.image = nil; return }
         thumb.image = NSWorkspace.shared.icon(forFile: path)
         guard artifact.kind == .image || artifact.kind == .file else { return }
 
         requestThumbnail(path: path, side: 80, scale: window?.backingScaleFactor ?? 2) { [weak self] image in
             guard let self, self.generation == token else { return }
+            self.thumb.contentTintColor = image.isTemplate ? OpusTheme.cream(0.6) : nil
             self.thumb.image = image
         }
     }
@@ -1051,7 +1053,9 @@ private final class ArtifactImageStripView: NSTableCellView {
     var selectedKey: String? {
         didSet { tiles.forEach { $0.isSelected = $0.artifact != nil && $0.artifact?.key == selectedKey } }
     }
-    private let tiles = (0..<ArtifactRows.imagesPerRow).map { _ in ArtifactTileView() }
+    private let tiles = (0..<ArtifactRows.imagesPerRow).map { _ in
+        ArtifactTileView(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1133,7 +1137,7 @@ private final class ArtifactTileView: NSView, NSDraggingSource {
         let token = generation
         nameLabel.stringValue = artifact?.displayName ?? ""
         layer?.contents = nil
-        guard let path = artifact?.resolvedPath else { return }
+        guard let path = artifact?.resolvedPath, ArtifactClassifier.allowsPreview(path) else { return }
         layer?.contents = NSWorkspace.shared.icon(forFile: path)
         requestThumbnail(path: path, side: 240, scale: window?.backingScaleFactor ?? 2) { [weak self] image in
             guard let self, self.generation == token else { return }
@@ -1177,6 +1181,18 @@ private func requestThumbnail(path: String, side: CGFloat, scale: CGFloat,
                 guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
                       let image = try? Attachment.scaled(source, limit: Int(side * scale)) else { return }
                 DispatchQueue.main.async { done(NSImage(cgImage: image, size: .zero)) }
+            }
+        } else {
+            Task.detached(priority: .utility) {
+                guard let file = ReplyMedia(path: path, cwd: "/") else { return }
+                let thumbnail = file.kind == .document ? nil : await ReplyThumbnail.load(file)
+                await MainActor.run {
+                    if let image = thumbnail?.image {
+                        done(NSImage(cgImage: image, size: .zero))
+                    } else if let icon = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil) {
+                        done(icon)
+                    }
+                }
             }
         }
     }

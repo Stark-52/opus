@@ -60,14 +60,14 @@ public enum ArtifactClassifier {
             // non-empty guard of its own, so a malformed transcript line
             // can hand this an empty string directly. This is the only
             // place that gets a vote, so the guard belongs here.
-            guard !raw.isEmpty else { return nil }
+            guard !raw.isEmpty, !raw.hasPrefix("//"), !raw.contains("\0") else { return nil }
             // A trailing `:12` is a line reference, not part of the name.
             let withoutLine = raw.replacingOccurrences(
                 of: ":[0-9]+(:[0-9]+)?$", with: "", options: .regularExpression)
             let resolved = PathDetector.resolvePath(withoutLine, cwd: candidate.cwd)
 
             guard let path = firstExisting(resolved, fileManager: fileManager) else { return nil }
-            guard !isNoise(path, cwd: candidate.cwd) else { return nil }
+            guard allowsPreview(path, cwd: candidate.cwd) else { return nil }
 
             var isDir: ObjCBool = false
             _ = fileManager.fileExists(atPath: path, isDirectory: &isDir)
@@ -76,6 +76,13 @@ public enum ArtifactClassifier {
             return Artifact(key: path, kind: kind, resolvedPath: path, urlString: nil,
                             timestamp: candidate.timestamp)
         }
+    }
+
+    public static func allowsPreview(_ path: String, cwd: String = "") -> Bool {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !isNoise(path, cwd: cwd) else { return false }
+        // An innocent-looking link can lead into a hidden directory.
+        let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        return target == path || !isNoise(target, cwd: cwd)
     }
 
     /// Paths that exist on disk and are still not artifacts.
@@ -131,6 +138,10 @@ public enum ArtifactClassifier {
 
         let components = (normalized as NSString).pathComponents.dropFirst()
         if components.contains(where: { $0.hasPrefix(".") }) { return true }
+        let name = (normalized as NSString).lastPathComponent.lowercased()
+        if ["pem", "p12", "pfx", "keychain", "keychain-db", "kdbx"].contains((name as NSString).pathExtension) { return true }
+        if name.range(of: #"(^|[._-])(credentials?|secrets?|passwords?|private[_-]?key|tokens?)([._-]|$)"#,
+                      options: .regularExpression) != nil { return true }
         if components.dropLast().contains(where: { $0.hasSuffix(".app") }) { return true }
         if let top = components.first, systemFolders.contains(top) { return true }
         if normalized.hasPrefix(home + "/Library/"),

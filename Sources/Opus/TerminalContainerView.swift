@@ -29,6 +29,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var attachmentReturn = AttachmentReturn()
     private var shelfHeight: NSLayoutConstraint!
     var previewURL: URL?
+    var previewFromReply = false
     /// Layout A's toolbar: the tabs on the left, the buttons on the right.
     private var topBar: ChromeBar!
     private var tabStrip: ChromeTabStrip!
@@ -60,36 +61,14 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// doc comment for the staleness guard this enables.
     private var contextMeterGeneration = 0
 
-    // Cmd+Shift+C reply drawer: Claude's latest answer with a copy button
-    // per block. Same pipeline shape as the context meter directly above
-    // (background read, generation-guarded apply on main), with a timer that
-    // only runs while the drawer is open.
     private var replyDrawer: ReplyDrawerView!
-    /// Owns the drawers (Copy on the left, Artifacts on the right) and,
-    /// through `onChange`, the reply and artifacts timers' lifecycles.
-    /// Optional rather than implicitly unwrapped, so a call that ever came
-    /// before `buildSubviews()` would find a closed dock instead of
-    /// crashing. Read as `drawerDock?.occupant ?? .none` everywhere.
     private var drawerDock: DrawerDock?
-    /// Artifacts drawer (Lot artifacts-drawer, Task 8), the dock's right-hand
-    /// occupant; `replyDrawer` is the left-hand one. See `buildSubviews`.
     private var artifactsDrawer: ArtifactsDrawerView!
     private var replyDrawerTimer: Timer?
-    /// Bumped on every `refreshReplyDrawer()` call — same staleness guard as
-    /// `contextMeterGeneration` above; see `refreshReplyDrawer`'s doc comment.
     private var replyDrawerGeneration = 0
-    /// `refreshReplyDrawer()` also fires on every activity change, and a
-    /// tool burst posts several in quick succession: while one read is in
-    /// flight, a new trigger is dropped rather than stacked behind it.
     private var replyDrawerRefreshInFlight = false
-
-    // Artifacts drawer (Lot artifacts-drawer, Task 9) — same shape as the
-    // reply drawer's timer/generation/in-flight trio directly above.
     private var artifactsGeneration = 0
     private var artifactsRefreshInFlight = false
-    /// Byte offset into the current session's transcript. Reset whenever the
-    /// bound session changes, so a tab switch cannot resume a new file from
-    /// the old file's offset.
     /// One read offset per session, because a tab can hold several panes
     /// (Cmd+D) and the drawer aggregates all of them into one list. A single
     /// offset would have every session resuming from another session's
@@ -289,7 +268,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         shelfHeight = shelf.heightAnchor.constraint(equalToConstant: 0)
         shelf.onInsert = { [weak self] in self?.insertAttachments() }
         shelf.onRemove = { [weak self] id in self?.activePane?.attachments.remove(id) }
-        shelf.onPreview = { [weak self] url in self?.previewAttachment(url) }
+        shelf.onPreview = { [weak self] url in
+            self?.previewFromReply = false
+            self?.previewAttachment(url)
+        }
         applyChromeLayout(OpusPreferences.shared.chromeLayout)
         shelfHeight.isActive = true
 
@@ -312,6 +294,15 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             drawerWidth,
             drawer.bottomAnchor.constraint(equalTo: area.bottomAnchor)
         ])
+        drawer.onPreview = { [weak self] url in
+            self?.previewFromReply = true
+            self?.previewAttachment(url)
+        }
+        drawer.onDismiss = { [weak self] in
+            guard let self, self.previewFromReply else { return }
+            self.previewFromReply = false
+            self.dismissAttachmentPreview()
+        }
         replyDrawer = drawer
 
         // Artifacts drawer (Task 8), second occupant of the dock, built
@@ -382,13 +373,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
                     self.startReplyDrawerTimer()
                 } else {
                     self.stopReplyDrawerTimer()
+                    self.replyDrawer.stopMedia()
                 }
 
-                // One refresh on open, then nothing until an event says
-                // something changed. There is no timer to start or stop any
-                // more: hook events drive this drawer, so a closed drawer
-                // costs exactly nothing and an open one costs one read per
-                // tool that finishes.
                 if occupant == .artifacts {
                     self.refreshArtifacts()
                     // Pay for QuickLook's setup here rather than on the
@@ -568,8 +555,12 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// stale id from a closed/replaced session) or can't be opened.
     private static func readTranscriptTail(sessionId: String, cwd: String,
                                            budget: Int = ContextMeter.tailBudgetBytes) -> Data? {
-        guard let url = transcriptURL(sessionId: sessionId, cwd: cwd),
-              let handle = try? FileHandle(forReadingFrom: url)
+        guard let url = transcriptURL(sessionId: sessionId, cwd: cwd) else { return nil }
+        return readTranscriptTail(url: url, budget: budget)
+    }
+
+    private static func readTranscriptTail(url: URL, budget: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url)
         else { return nil }
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd() else { return nil }
@@ -715,7 +706,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func toggleReplyDrawer() {
-        guard activePane?.isCodex != true else { return }
         drawerDock?.toggle(.reply)
     }
 
@@ -728,70 +718,92 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         replyDrawerTimer = timer
     }
 
-    /// Called from `toggleReplyDrawer()`'s close branch. Also the reason a
-    /// closed drawer's timer really does stop rather than silently leaking:
-    /// `Timer.invalidate()` removes it from the run loop immediately (no
-    /// further fires can land, in-flight or otherwise — a fire already
-    /// dispatched to the background queue before invalidate() still lands,
-    /// but its result is dropped by `refreshReplyDrawer`'s own generation
-    /// guard below once it hops back to main, same as any other stale
-    /// background read in this file), and `replyDrawerTimer = nil` lets the
-    /// next `startReplyDrawerTimer()` call (the drawer's next open) pass its
-    /// own `guard replyDrawerTimer == nil` and actually schedule a fresh one
-    /// instead of no-op'ing forever.
     private func stopReplyDrawerTimer() {
         replyDrawerTimer?.invalidate()
         replyDrawerTimer = nil
     }
 
-    /// The open drawer's refresh: on opening, every 2s while open, and on
-    /// every activity change or tab switch. Resolves the active pane's
-    /// session, reads the transcript's tail off the main queue and hands the
-    /// latest answer to the drawer. The generation counter drops a result
-    /// that a newer refresh has overtaken; the in-flight flag keeps a burst
-    /// of activity events from stacking reads.
-    ///
-    /// No bound session for the active pane means no answer rather than
-    /// some other session's: the same "no data beats wrong data" rule as
-    /// the context meter (see `activeSessionId()`).
+    private struct DrawerSource {
+        let sessionId: String
+        let transcriptURL: URL?
+        let cwd: String
+        let isCodex: Bool
+    }
+
+    private func drawerSource(for pane: TabPane) -> DrawerSource? {
+        let cwd = pane.launchDirectory
+        if pane.isCodex, let wrapper = pane.wrapper {
+            return DrawerSource(sessionId: wrapper.sessionId, transcriptURL: wrapper.codexMonitor?.file,
+                                cwd: cwd, isCodex: true)
+        }
+        guard let id = sessionId(for: pane) else { return nil }
+        // A hook can report a different directory after a project switch.
+        let reported = ClaudeStateStore.shared.transcriptPath(forPaneToken: ObjectIdentifier(pane.terminal))
+        let file = reported.map(URL.init(fileURLWithPath:)) ?? Self.transcriptURL(sessionId: id, cwd: cwd)
+        return DrawerSource(sessionId: id, transcriptURL: file, cwd: cwd, isCodex: false)
+    }
+
+    func codexRolloutChanged(_ monitor: CodexBridge) {
+        guard tabPanes.indices.contains(activeTabIndex),
+              tabPanes[activeTabIndex].contains(where: { $0.wrapper?.codexMonitor === monitor }) else { return }
+        if activePane?.wrapper?.codexMonitor === monitor { refreshReplyDrawer() }
+        refreshArtifacts()
+    }
+
+    // The bridge skips history on resume, but the drawer needs the last answer from that history.
+    private var replyCursor = CodexRollout()
+    private var replySession: String?
+    private var replyPending = false
+
     private func refreshReplyDrawer() {
         guard drawerDock?.occupant == .reply || swipeTarget == .reply else { return }
-        guard !replyDrawerRefreshInFlight else { return }
-        replyDrawerGeneration += 1
-        let generation = replyDrawerGeneration
-
-        guard let sessionId = activeSessionId() else {
+        let source = activePane.flatMap(drawerSource)
+        replyDrawer.isCodex = source?.isCodex == true
+        if source?.sessionId != replySession {
+            replySession = source?.sessionId
+            replyDrawerGeneration += 1
+            replyCursor = CodexRollout()
             replyDrawer.reply = nil
-            return
         }
-        let cwd = OpusPreferences.shared.workingDirectory
+        guard let source, let url = source.transcriptURL else { return }
+        guard !replyDrawerRefreshInFlight else { replyPending = true; return }
+        let generation = replyDrawerGeneration
+        let cursor = replyCursor
+        let previous = replyDrawer.presentation
         replyDrawerRefreshInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let reply = ReplyReader.lastReply { budget in
-                Self.readTranscriptTail(sessionId: sessionId, cwd: cwd, budget: budget)
+            var next = cursor
+            var directory = source.cwd
+            let answer: String?
+            if source.isCodex {
+                try? next.read(url)
+                answer = next.latestReply
+                directory = next.replyDirectory ?? directory
+            } else {
+                answer = ReplyReader.lastReply(directory: { directory = $0 }) { budget in
+                    Self.readTranscriptTail(url: url, budget: budget)
+                }
             }
+            let update = previous.text == answer && previous.cwd == directory
+                ? nil : ReplyPresentation(text: answer, cwd: directory)
+            let result = next
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.replyDrawerRefreshInFlight = false
-                guard self.replyDrawerGeneration == generation else { return }
-                self.replyDrawer.reply = reply
+                if self.replyDrawerGeneration == generation {
+                    self.replyCursor = result
+                    if let update { self.replyDrawer.show(update) }
+                }
+                if self.replyPending {
+                    self.replyPending = false
+                    self.refreshReplyDrawer()
+                }
             }
         }
     }
 
-    // MARK: Artifacts drawer (Lot artifacts-drawer, Task 9, Cmd+Shift+A)
-
-    /// Same shape as the reply drawer's pipeline: a Timer that only runs
-    /// while the drawer is the dock's occupant, a generation counter
-    /// guarding the background to main handoff, and an in-flight flag so a
-    /// burst of triggers does not stack overlapping disk reads.
-    ///
-    /// The interval is 1.5s rather than the reply drawer's 5s because an
-    /// incremental read of the bytes appended since the last tick is far
-    /// cheaper than the reply drawer's full directory scan, and because a
-    /// file Claude just wrote should show up while the user is still
-    /// looking for it.
-
+    private var codexExtractors: [String: CodexArtifactExtractor] = [:]
+    private var artifactsPending = false
 
     /// Clear the drawer AND forget which session it was showing.
     ///
@@ -812,6 +824,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private func resetArtifactsSession() {
         artifactsSessionIds = []
         artifactsOffsets = [:]
+        codexExtractors = [:]
         artifactsGeneration += 1
         artifactsDrawer.update(artifacts: [], hasSession: false, hasTranscript: false)
     }
@@ -829,6 +842,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // with Cmd+D is one piece of work seen from two angles, so its panes
         // share one drawer; separate tabs stay separate. That grouping replaced
         // the original one-pane-one-drawer rule.
+        artifactsDrawer.isCodex = activePane?.isCodex == true
         let sources = activeTabArtifactSources()
         guard !sources.isEmpty else {
             resetArtifactsSession()
@@ -839,6 +853,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         if ids != artifactsSessionIds {
             artifactsSessionIds = ids
             artifactsOffsets = [:]
+            codexExtractors = [:]
             artifactsDrawer.update(artifacts: [], hasSession: true, hasTranscript: false)
             // Any read still in flight belongs to the PREVIOUS tab. Bump here
             // so its result is dropped rather than merged into a list that is
@@ -849,16 +864,14 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // A session with no transcript on disk yet is not a session with no
         // artifacts, and the drawer says which. With several panes, "has a
         // transcript" is true as soon as ANY of them does.
-        let readable = sources.compactMap { source -> (String, URL)? in
-            guard let url = source.transcriptURL else { return nil }
-            return (source.sessionId, url)
-        }
+        let readable = sources.filter { $0.transcriptURL != nil }
         guard !readable.isEmpty else {
             artifactsDrawer.update(artifacts: [], hasSession: true, hasTranscript: false)
             return
         }
 
-        guard !artifactsRefreshInFlight else { return }
+        guard !artifactsRefreshInFlight else { artifactsPending = true; return }
+        let extractors = codexExtractors
 
         artifactsGeneration += 1
         let generation = artifactsGeneration
@@ -872,16 +885,33 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             // could not have interleaved two sessions; the timestamps can.
             var merged = existing
             var newOffsets = offsets
-            for (sessionId, url) in readable {
+            var updated = extractors
+            for source in readable {
+                guard let url = source.transcriptURL else { continue }
+                let sessionId = source.sessionId
+                var parser = updated[sessionId] ?? CodexArtifactExtractor(cwd: source.cwd)
                 let result = TranscriptArtifactReader.read(
-                    url: url, from: offsets[sessionId] ?? 0, existing: merged)
+                    url: url, from: offsets[sessionId] ?? 0, existing: merged,
+                    extract: { line in
+                        source.isCodex ? parser.candidates(fromLine: line)
+                            : TranscriptArtifactExtractor.candidates(fromLine: line)
+                    })
+                if source.isCodex { updated[sessionId] = parser }
                 merged = result.artifacts
                 newOffsets[sessionId] = result.offset
             }
+            let parsers = updated
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.artifactsRefreshInFlight = false
+                defer {
+                    if self.artifactsPending {
+                        self.artifactsPending = false
+                        self.refreshArtifacts()
+                    }
+                }
                 guard self.artifactsGeneration == generation else { return }
+                self.codexExtractors = parsers
                 self.artifactsOffsets = newOffsets
                 self.artifactsDrawer.update(
                     artifacts: merged, hasSession: true, hasTranscript: true)
@@ -889,29 +919,13 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         }
     }
 
-    /// One entry per pane of the active tab that has a session bound, with
-    /// the transcript that pane's own hooks reported when they reported one.
-    private func activeTabArtifactSources() -> [(sessionId: String, transcriptURL: URL?)] {
+    private func activeTabArtifactSources() -> [DrawerSource] {
         guard tabPanes.indices.contains(activeTabIndex) else { return [] }
-        let cwd = OpusPreferences.shared.workingDirectory
         var seen = Set<String>()
-        return tabPanes[activeTabIndex].compactMap { pane in
-            let token = ObjectIdentifier(pane.terminal)
-            guard let sessionId = sessionId(for: pane),
-                  seen.insert(sessionId).inserted   // shared backend: one session, several panes
-            else { return nil }
-            // The hook says which file it writes to; the derivation below only
-            // guesses, and guesses wrong whenever the pane is not in the
-            // working directory held in preferences.
-            let reported = ClaudeStateStore.shared.transcriptPath(forPaneToken: token)
-            let url = reported.map(URL.init(fileURLWithPath:))
-                ?? Self.transcriptURL(sessionId: sessionId, cwd: cwd)
-            return (sessionId, url)
-        }
+        return tabPanes[activeTabIndex].compactMap(drawerSource).filter { seen.insert($0.sessionId).inserted }
     }
 
     func toggleArtifactsDrawer() {
-        guard activePane?.isCodex != true else { return }
         drawerDock?.toggle(.artifacts)
     }
 
@@ -1073,7 +1087,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// swipe's and must not reach the terminal. A gesture counts only if it
     /// starts over the terminal area, drawers included.
     private func handleSwipe(_ event: NSEvent) -> Bool {
-        guard activePane?.isCodex != true, let dock = drawerDock else { return false }
+        guard let dock = drawerDock else { return false }
         guard let phase = Self.swipePhase(phase: event.phase, momentumPhase: event.momentumPhase) else { return false }
         if phase == .began, let lost = swipeTarget {
             // The previous swipe never reported its end: put its drawer back
@@ -1898,6 +1912,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // some later event happened to refresh, which read as the drawer
         // remembering a pane that no longer exists. refreshArtifacts notices
         // the set changed and rebuilds from what is left.
+        refreshReplyDrawer()
         refreshArtifacts()
     }
 
@@ -1963,6 +1978,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         window?.makeFirstResponder(newPane.terminal)
         refreshAttachments()
         refreshActiveTabTitle()
+        refreshTabBarStates()
+        refreshReplyDrawer()
+        refreshArtifacts()
     }
 
     func switchTab(to index: Int) {
@@ -2001,14 +2019,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let pane = panes[savedIdx]
         window?.makeFirstResponder(pane.terminal)
         refreshAttachments()
-        buttonBar.showsClaudeDrawers = !pane.isCodex
         statusBar.usage = pane.isCodex ? [] : usageWindows
         if pane.isCodex {
             pane.wrapper?.codexMonitor?.markSeen()
             refreshTabBarStates()
-            swipeTarget = nil
-            swipeTracker = DrawerSwipeTracker()
-            drawerDock?.show(.none)
         }
 
         // The user is now looking at this pane — a `.done`/`.needsInput`
@@ -2177,6 +2191,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             tabActivePaneIndex[activeTabIndex] = index
             refreshActiveTabTitle()
             refreshTabBarStates()
+            refreshReplyDrawer()
             refreshAttachments()
         }
     }
@@ -2187,7 +2202,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
     private func refreshAttachments() {
         let entries = activePane?.attachments.entries ?? []
-        if !entries.contains(where: { $0.item?.url == previewURL }) { dismissAttachmentPreview() }
+        if !previewFromReply, !entries.contains(where: { $0.item?.url == previewURL }) { dismissAttachmentPreview() }
         shelf.isHidden = entries.isEmpty
         shelfHeight.constant = entries.isEmpty ? 0 : AttachmentShelf.height
         shelf.display(entries)

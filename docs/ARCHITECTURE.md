@@ -177,11 +177,21 @@ The first unmodified Return inserts a ready draft into one PTY without submittin
 
 Run the visual check with an existing output folder in `OPUS_RENDER_PROBE` and `swift test --disable-sandbox --filter RenderProbeTests.testRenderAttachments`. The default fixtures are synthetic. Place a decodable movie named `Walkthrough.mov` there to exercise AVFoundation and check the extracted frames, frame rate and audio metadata.
 
+## Reply and Artifacts drawers
+
+Cmd+Shift+C follows the focused pane. `ReplyReader` pairs the last Claude answer with its transcript directory. For Codex, the drawer uses the file already claimed by `CodexBridge`. Its own `CodexRollout` cursor includes earlier turns when a conversation resumes. Only a matching `task_complete` publishes a new answer and directory. Tool commentary, partial lines and interrupted turns leave the prior answer in place.
+
+Cmd+Shift+A aggregates the tab's panes. Claude hooks and changes to a Codex rollout trigger incremental reads while Artifacts is open. `CodexArtifactExtractor` carries the directory and pending tool calls between reads. It takes paths from patch headers and shell commands and scans assistant messages for files and web links. A tool result prompts a second check because a file can appear after the call was logged. Both agents share `ArtifactClassifier`, which checks hidden and sensitive paths including symlink targets.
+
+`ReplyPresentation` keeps the source blocks for copying. It resolves local references outside fenced code against the answer's directory on a utility queue. The two-second refresh reuses the same views whenever text and directory match. ImageIO, AVFoundation, Core Graphics and Quick Look produce previews off the main thread. An in-memory cache checks file size and modification date on reuse. Playback uses a local AVPlayerView with external references disabled and stops on dismissal or answer change. The shelf, reply cards and Artifacts use the shared Quick Look panel.
+
+Set `OPUS_RENDER_PROBE` to an existing output folder and run `swift test --disable-sandbox --filter RenderProbeTests.testRenderMediaReplies` for the three synthetic drawer captures. Only the test uses `ffmpeg` when available to encode the sample. If encoding or decoding is unavailable it supplies the synthetic first frame directly.
+
 ## Codex tabs and the delegation bridge
 
 Both hosts route Cmd+Shift+T and the tab strip's `+` menu through `TerminalContainerView.spawnNewTab`. A `PrivateTerminalTab` with a `CodexLaunch` uses its own SwiftTerm PTY and the normal login shell environment. A manual tab runs `exec codex` in the configured working directory, independently of the shared preset. Cmd+K in a Codex tab opens `codex resume --all` in a new tab. Resume from a copied id resolves a UUID and runs `codex resume <uuid>`. A restart discards the resume target and first prompt. A split starts a manual Codex session.
 
-Codex panes never enter ClaudeStateStore's pid, pending-spawn or session maps. They pass TUI cursor controls through, ignore Claude bell handling and show a path-drawn terminal robot in the avatar slot. Switching to Codex clears the Claude status figures and closes the transcript drawers. Claude's shared backend, event socket and Terminal.app mirror remain independent.
+Codex panes never enter ClaudeStateStore's pid, pending-spawn or session maps. They pass TUI cursor controls through, ignore Claude bell handling and show a path-drawn terminal robot in the avatar slot. Switching to Codex clears the Claude status figures and rebinds open drawers to the selected tab. Claude's shared backend, event socket and Terminal.app mirror remain independent.
 
 `OpusBridgeKit` exchanges newline-delimited JSON over the owner-only `/tmp/opus-bridge.sock`. The client sends `askGPT` for `ask --gpt`, so an older server rejects the request. `BridgeCoordinator` opens the tab with `activate: false` and passes one shell-quoted argument after `--`. `opus.codexApproval` defaults to `never` and `opus.codexSandbox` to `read-only`. Settings also offers `on-request`, `untrusted` and `workspace-write`. These choices apply only to delegated launches. The bridge returns `accepted` with an Opus handle before Codex assigns the thread UUID. `reply` and `ask --to` route by this handle.
 

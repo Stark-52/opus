@@ -32,7 +32,10 @@ struct CodexRollout {
     private var answer: String?
     private var waitingCall: String?
     private var partial = Data()
-    private var offset: UInt64 = 0
+    private(set) var latestReply: String?
+    private(set) var replyDirectory: String?
+    private var cwd: String?
+    private(set) var offset: UInt64 = 0
     private var inode: ino_t?
 
     /// A follow-up reserves the pane before its Return reaches the PTY.
@@ -78,10 +81,16 @@ struct CodexRollout {
 
     private mutating func consume(_ line: Data) {
         guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let payload = row["payload"] as? [String: Any],
-              let type = payload["type"] as? String else { return }
+              let payload = row["payload"] as? [String: Any] else { return }
+        if let kind = row["type"] as? String, ["session_meta", "turn_context"].contains(kind),
+           let directory = payload["cwd"] as? String, directory.hasPrefix("/") {
+            cwd = directory
+            return
+        }
+        guard let type = payload["type"] as? String else { return }
         if row["type"] as? String == "response_item" {
             guard turn != nil else { return }
+            if type == "function_call" || type == "custom_tool_call" { answer = nil }
             if type == "function_call", let name = payload["name"] as? String,
                ["request_user_input", "request_permissions"].contains(name) {
                 waitingCall = payload["call_id"] as? String
@@ -115,7 +124,12 @@ struct CodexRollout {
         guard let turn, id == nil || id == turn else { return }
         switch type {
         case "task_complete":
-            state = .done(payload["last_agent_message"] as? String ?? answer ?? "")
+            let final = payload["last_agent_message"] as? String ?? answer ?? ""
+            if !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                latestReply = final
+                replyDirectory = cwd
+            }
+            state = .done(final)
             if firstEnd == nil { firstEnd = state }
             self.turn = nil
         case "turn_aborted":
