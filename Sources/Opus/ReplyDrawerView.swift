@@ -140,29 +140,35 @@ final class ReplyDrawerView: NSView {
         scrollView.isHidden = isEmpty
         copyAllButton.isHidden = isEmpty
 
-        for entry in presentation.rows {
+        presentation.populate(stack, inset: OpusTheme.insetPanel, preview: onPreview,
+                              stop: { [weak self] in self?.stopMedia() })
+        // A new answer starts at its top, not wherever the last one was left.
+        documentView.scroll(.zero)
+    }
+}
+
+extension ReplyPresentation {
+    func populate(_ stack: NSStackView, inset: CGFloat, preview: ((URL) -> Void)?, stop: @escaping () -> Void) {
+        for entry in rows {
             let row: NSView
             switch entry {
             case .text(let block, let index):
                 if case .heading = block.kind, let previous = stack.arrangedSubviews.last {
                     stack.setCustomSpacing(18, after: previous)
                 }
-                row = BlockRow(block: block) { [weak self] in
-                    guard let self else { return [] }
-                    return ReplyMarkdown.section(startingAt: index, in: self.blocks)
+                row = BlockRow(block: block) {
+                    return ReplyMarkdown.section(startingAt: index, in: blocks)
                 }
             case .media(let file):
                 let card = ReplyMediaView(file)
-                card.onPreview = { [weak self] url in self?.onPreview?(url) }
-                card.onPlay = { [weak self] in self?.stopMedia() }
+                card.onPreview = preview
+                card.onPlay = stop
                 row = card
             }
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor,
-                                       constant: -2 * OpusTheme.insetPanel).isActive = true
+                                       constant: -2 * inset).isActive = true
         }
-        // A new answer starts at its top, not wherever the last one was left.
-        documentView.scroll(.zero)
     }
 }
 
@@ -303,7 +309,7 @@ final class CopyButton: NSButton {
     }
 }
 
-private final class FlippedView: NSView {
+final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 

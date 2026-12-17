@@ -114,6 +114,11 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// subtle; this needs to read as an unmistakable state change).
     private static let broadcastBorderColor = OpusTheme.cyan.withAlphaComponent(0.8).cgColor
 
+    private var readingTabs: [Bool] = []
+    private var reader: ReadingView?
+    private weak var readingPane: TabPane?
+    private var readingTimer: Timer?
+    private var readingFeed: ReadingFeed?
     private var tabs: [NSView] = []
     private var tabPanes: [[TabPane]] = []
     private var tabActivePaneIndex: [Int] = []
@@ -161,6 +166,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         wantsLayer = true
         buildSubviews()
         bootstrapFirstTab()
+        readingTabs.append(OpusPreferences.shared.startInReadingMode)
         // Fix round 2 (v1.4.1): sync the tab bar / context meter / terminal-
         // area constants to the real (single-tab) state right away.
         // updateTabIndicator() is otherwise only ever invoked by
@@ -244,6 +250,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // setting's (see ChromeArrangement).
         let area = NSView()
         addSubview(area)
+        area.clipsToBounds = true
         terminalArea = area
 
         let top = ChromeBar(edge: .minY)
@@ -254,6 +261,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         tabs.onNewTab = { [weak self] in _ = self?.spawnNewTab() }
         tabs.onNewCodeModeTab = { [weak self] in _ = self?.spawnNewTab(codeMode: true) }
         let buttons = ChromeButtonBar(frame: .zero)
+        buttons.onRead = { [weak self] in self?.toggleReading() }
         buttons.onCopy = { [weak self] in self?.toggleReplyDrawer() }
         buttons.onArtifacts = { [weak self] in self?.toggleArtifactsDrawer() }
         buttons.onKeychain = { SecretsPanel.shared.toggle() }
@@ -369,7 +377,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
                 guard let self else { return }
                 self.buttonBar.activeDrawer = occupant
                 self.activePane?.mediaReplies.dismiss()
-                if occupant == .reply {
+                if occupant == .reply && self.reader == nil {
                     if !self.openingPreparedReply { self.refreshReplyDrawer() }
                     self.startReplyDrawerTimer()
                 } else {
@@ -426,7 +434,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         super.viewDidMoveToWindow()
         if window != nil {
             startContextMeterTimer()
+            if reader == nil { restoreReading() }
         } else {
+            endReading()
             stopContextMeterTimer()
         }
     }
@@ -539,14 +549,15 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// trying both of `ClaudeSessionLocator`'s known cwd-encoding schemes
     /// (see its doc comment) rather than duplicating that encoding logic
     /// here.
-    private static func transcriptURL(sessionId: String, cwd: String) -> URL? {
-        let fm = FileManager.default
-        let projectsRoot = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/projects")
-        for name in ClaudeSessionLocator.projectDirNameCandidates(for: cwd) {
-            let url = projectsRoot.appendingPathComponent(name).appendingPathComponent("\(sessionId).jsonl")
-            if fm.fileExists(atPath: url.path) { return url }
+    private static func transcriptCandidates(sessionId: String, cwd: String) -> [URL] {
+        let root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/projects")
+        return ClaudeSessionLocator.projectDirNameCandidates(for: cwd).map { name in
+            root.appendingPathComponent(name).appendingPathComponent("\(sessionId).jsonl")
         }
-        return nil
+    }
+
+    private static func transcriptURL(sessionId: String, cwd: String) -> URL? {
+        transcriptCandidates(sessionId: sessionId, cwd: cwd).first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// Tail-read (see `ContextMeter.tailBudgetBytes`) the transcript for
@@ -745,6 +756,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func codexRolloutChanged(_ monitor: CodexBridge) {
+        if monitor.activity == .working {
+            tabPanes.joined().first { $0.wrapper?.codexMonitor === monitor }?.insertedInTerminal = false
+        }
         if monitor.rollout.completion != nil, OpusPreferences.shared.autoShowMediaReplies,
            let pane = tabPanes.joined().first(where: { $0.wrapper?.codexMonitor === monitor }),
            let wrapper = pane.wrapper {
@@ -765,6 +779,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     private func offerMediaReply(in pane: TabPane) {
+        if readingPane === pane { pane.mediaReplies.dismiss(); return }
         guard let request = pane.mediaReplies.begin(enabled: OpusPreferences.shared.autoShowMediaReplies,
                                                    active: pane === activePane, dockFree: dockFree) else { return }
         let reported = request.text == nil
@@ -801,7 +816,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var replyPending = false
 
     private func refreshReplyDrawer() {
-        guard drawerDock?.occupant == .reply || swipeTarget == .reply else { return }
+        guard reader == nil, drawerDock?.occupant == .reply || swipeTarget == .reply else { return }
         let source = activePane.flatMap(drawerSource)
         replyDrawer.isCodex = source?.isCodex == true
         if source?.sessionId != replySession {
@@ -1712,6 +1727,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             applyChromeLayout(layout)
             layoutSubtreeIfNeeded()
         }
+        guard reader == nil else { return }
         let newFont = OpusPreferences.shared.resolvedTerminalFont()
         for paneList in tabPanes {
             for pane in paneList {
@@ -1813,6 +1829,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         pane.start()
         tabs.append(pane.terminal)
         tabPanes.append([pane])
+        readingTabs.append(OpusPreferences.shared.startInReadingMode && codex != .resume(nil))
         tabActivePaneIndex.append(0)
         tabTitles.append(pane.title)
         recordPendingSpawn(pane)
@@ -1836,7 +1853,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// True when this pane's terminal has the keyboard in a key window.
     func paneHasKeyboardFocus(_ pane: TabPane) -> Bool {
         guard let window, window.isKeyWindow else { return false }
-        return window.firstResponder === pane.terminal
+        return window.firstResponder === pane.terminal || (readingPane === pane && window.firstResponder === reader?.prompt)
     }
 
     /// Types a prompt into one pane and submits it: pasted as one block, then
@@ -1852,7 +1869,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     static func submitPrompt(_ text: String, bracketed: Bool, send: @escaping (ArraySlice<UInt8>) -> Void) {
-        send(ArraySlice(bracketedPaste(text, enabled: bracketed)))
+        if !text.isEmpty { send(ArraySlice(bracketedPaste(text, enabled: bracketed))) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             send(ArraySlice<UInt8>([0x0D]))
         }
@@ -1871,6 +1888,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             return
         }
         closeFindBarIfOpen()
+        if reader != nil { toggleReading() }
         if let wrapper = pane.wrapper {
             hideDeadOverlay(forPane: pane)   // stale overlay would eat the fresh TUI
             wrapper.restartFresh()
@@ -1913,6 +1931,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // sees it in `tabPanes[activeTabIndex]` and clears its border too.
         broadcastArmed = false
 
+        if readingPane === pane { endReading() }
         pane.terminate()
 
         let view = pane.terminal
@@ -1933,6 +1952,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             // The tab itself has nothing left to show — drop it.
             tabs[tabIdx].removeFromSuperview()
             tabs.remove(at: tabIdx)
+            readingTabs.remove(at: tabIdx)
             tabPanes.remove(at: tabIdx)
             tabActivePaneIndex.remove(at: tabIdx)
             tabTitles.remove(at: tabIdx)
@@ -1962,10 +1982,12 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // the set changed and rebuilds from what is left.
         refreshReplyDrawer()
         refreshArtifacts()
+        if reader == nil { restoreReading() }
         if let activePane { offerMediaReply(in: activePane) }
     }
 
     func splitActivePane(vertical: Bool) {
+        endReading()
         guard let oldPane = activePane,
               tabPanes.indices.contains(activeTabIndex) else { return }
         closeFindBarIfOpen()
@@ -2030,10 +2052,12 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         refreshTabBarStates()
         refreshReplyDrawer()
         refreshArtifacts()
+        restoreReading()
     }
 
     func switchTab(to index: Int) {
         guard tabs.indices.contains(index) else { return }
+        endReading()
         closeFindBarIfOpen()
         // Cockpit (Lot 3, Task 7): any tab change disarms broadcast. This
         // MUST run before `activeTabIndex` is reassigned below — disarming
@@ -2067,7 +2091,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         guard panes.indices.contains(savedIdx) else { return }
         let pane = panes[savedIdx]
         window?.makeFirstResponder(pane.terminal)
+        if paneActivity(pane) == .needsInput { readingTabs[index] = false }
         refreshAttachments()
+        restoreReading()
         statusBar.usage = pane.isCodex ? [] : usageWindows
         if pane.isCodex {
             pane.wrapper?.codexMonitor?.markSeen()
@@ -2209,7 +2235,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let sources: [Attachment.Source]
         switch input {
         case .text(let text):
-            sendToActivePane(AppDelegate.composeSendPayload(template: template ?? "", clipboard: text))
+            let payload = AppDelegate.composeSendPayload(template: template ?? "", clipboard: text)
+            sendToActivePane(payload)
             return
         case .files(let urls):
             guard pane.acceptsAttachments else {
@@ -2223,14 +2250,17 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             sources = [.screenshot(bytes)]
         }
         broadcastArmed = false
-        drawerDock?.show(.none)
-        window?.makeFirstResponder(pane.terminal)
+        if reader == nil { drawerDock?.show(.none) }
+        focusInput()
         syncAttachmentFocus()
         pane.attachments.add(sources, template: template)
     }
 
     func discardAttachments(_ wrapper: PrivateTerminalTab) {
-        tabPanes.joined().first { $0.wrapper === wrapper }?.attachments.clear()
+        guard let pane = tabPanes.joined().first(where: { $0.wrapper === wrapper }) else { return }
+        pane.attachments.clear()
+        pane.insertedInTerminal = false
+        if pane === readingPane { toggleReading() }
     }
 
     func syncAttachmentFocus() {
@@ -2273,7 +2303,11 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         guard let pane = activePane, pane.shellPid > 0,
               let chunks = pane.attachments.takePastes(codex: pane.isCodex) else { NSSound.beep(); return }
         broadcastArmed = false
-        window?.makeFirstResponder(pane.terminal)
+        focusInput()
+        if reader != nil {
+            pane.insertedInTerminal = true
+            updateReadingStatus()
+        }
         for text in chunks {
             let bytes = ArraySlice(Self.bracketedPaste(text, enabled: true))
             if let wrapper = pane.wrapper { wrapper.sendInput(bytes: bytes) }
@@ -2282,7 +2316,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     private func sendToActivePane(_ text: String) {
-        deliverAsPaste(text)
+        if let reader { reader.prompt.insertText(text, replacementRange: reader.prompt.selectedRange()) }
+        else { deliverAsPaste(text) }
     }
 
     func insertIntoActivePane(_ text: String) {
@@ -2382,7 +2417,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard let input = AttachmentInput.read(sender.draggingPasteboard),
               tabPanes.indices.contains(activeTabIndex) else { return false }
-        if let pane = tabPanes[activeTabIndex].first(where: {
+        if reader == nil, let pane = tabPanes[activeTabIndex].first(where: {
             $0.terminal.bounds.contains($0.terminal.convert(sender.draggingLocation, from: nil))
         }) {
             window?.makeFirstResponder(pane.terminal)
@@ -2483,6 +2518,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // so every existing call site that keeps the tab-bar dots current
         // (paneActivityChanged, closePane, markActiveTabSeen,
         // updateTabIndicator) keeps this one current for free too.
+        for index in tabStrip.states.indices where tabStrip.states[index] == .needsInput && readingTabs.indices.contains(index) {
+            readingTabs[index] = false
+        }
+        updateReadingStatus()
         activeActivity = tabStrip.states.indices.contains(activeTabIndex) ? tabStrip.states[activeTabIndex] : .idle
         MenuBarAvatar.shared.report(tabStrip.states, from: self, titles: tabStrip.titles, codex: tabStrip.codexTabs,
                                     describe: { [weak self] index in self?.tabStrip.stateLine(forTab: index) }) { [weak self] index in
@@ -2516,6 +2555,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let idx = tabActivePaneIndex.indices.contains(activeTabIndex) ? tabActivePaneIndex[activeTabIndex] : 0
         let panes = tabPanes[activeTabIndex]
         guard panes.indices.contains(idx) else { return }
+        if reader != nil { focusInput() }
         panes[idx].wrapper?.codexMonitor?.markSeen()
         if let sessionId = sessionId(for: panes[idx]) {
             ClaudeStateStore.shared.markSeen(sessionId: sessionId)
@@ -2545,6 +2585,17 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // own .opusClaudeEvent observer (it owns the global registry) — this
         // container only needs to react to the RESULT, for notifications.
         notifyIfNeeded(for: event)
+
+        for pane in tabPanes.joined() where sessionId(for: pane) == event.sessionId {
+            switch event.kind {
+            case .toolUse(let name): pane.lastTool = name
+            case .promptSubmitted, .sessionStarted:
+                pane.lastTool = nil
+                pane.insertedInTerminal = false
+            default: break
+            }
+        }
+        updateReadingStatus()
 
         if OpusPreferences.shared.autoShowMediaReplies {
             switch event.kind {
@@ -2669,6 +2720,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
               tabPanes.indices.contains(0),
               let pane = tabPanes[0].first(where: { $0.wrapper == nil }) else { return }
         pane.attachments.clear()
+        pane.insertedInTerminal = false
+        if pane === readingPane { toggleReading() }
         hideDeadOverlay(forPane: pane)
         if let sessionId = note.userInfo?["sessionId"] as? String {
             ClaudeStateStore.shared.bindSession(paneToken: ObjectIdentifier(pane.terminal), sessionId: sessionId)
@@ -2690,6 +2743,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     private func showDeadOverlay(forPane pane: TabPane, isShared: Bool) {
+        if pane === readingPane { toggleReading() }
         pane.attachments.clear()
         let id = ObjectIdentifier(pane.terminal)
         if deadOverlays[id] != nil { return }   // already up
@@ -3003,5 +3057,186 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
         if let url = URL(string: link) { NSWorkspace.shared.open(url) }
+    }
+}
+
+extension TerminalContainerView {
+    func focusInput() {
+        if let reader { window?.makeFirstResponder(reader.prompt) }
+        else if let terminal = activeTerminal { window?.makeFirstResponder(terminal) }
+    }
+
+    func readingKey(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool? {
+        if mods == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "r" {
+            if !event.isARepeat { toggleReading() }
+            return true
+        }
+        guard let reader else { return nil }
+        if mods == [.command, .shift], ["g", "i"].contains(event.charactersIgnoringModifiers?.lowercased()) {
+            toggleReading()
+            return nil
+        }
+        if event.keyCode == 53, !reader.prompt.hasMarkedText() {
+            toggleReading()
+            return true
+        }
+        if mods == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c", "a", "x", "z": return false
+            case "v":
+                if artifactsDrawerHasFocus { return false }
+                focusInput()
+                reader.prompt.paste(nil)
+                return true
+            case "f", "g", "k":
+                toggleReading()
+                return nil
+            default: break
+            }
+            if [125, 126].contains(event.keyCode) { return false }
+        }
+        return nil
+    }
+
+    private func paneActivity(_ pane: TabPane) -> PaneActivity {
+        if let monitor = pane.wrapper?.codexMonitor { return monitor.activity }
+        return sessionId(for: pane).map(ClaudeStateStore.shared.state(forSessionId:)) ?? .idle
+    }
+
+    private func toggleReading() {
+        guard readingTabs.indices.contains(activeTabIndex) else { return }
+        readingTabs[activeTabIndex] = reader == nil
+        if reader == nil { restoreReading() }
+        else {
+            endReading()
+            focusInput()
+        }
+    }
+
+    private func restoreReading() {
+        guard reader == nil, let pane = activePane, readingTabs.indices.contains(activeTabIndex),
+              readingTabs[activeTabIndex] else { return }
+        let picker = pane.wrapper?.codex == .resume(nil) && pane.wrapper?.codexMonitor?.file == nil
+        guard ReadingMode.shouldRead(preferred: true, supported: pane.acceptsAttachments,
+                                     activity: paneActivity(pane), picker: picker) else {
+            readingTabs[activeTabIndex] = false
+            return
+        }
+        syncAttachmentFocus()
+        closeFindBarIfOpen()
+        broadcastArmed = false
+        pane.mediaReplies.dismiss()
+        replyDrawerGeneration += 1
+        stopReplyDrawerTimer()
+        replyDrawer.stopMedia()
+        replyDrawer.reply = nil
+        let view = ReadingView(frame: .zero)
+        reader = view
+        readingPane = pane
+        buttonBar.reading = true
+        let wide = bounds.width - OpusPreferences.shared.drawerWidth(for: .reply) >= 440
+        view.install(in: self, terminalArea: terminalArea, topBar: topBar, replyDrawer: replyDrawer, wide: wide)
+        view.prompt.string = pane.readingDraft
+        view.prompt.setSelectedRange(NSRange(location: (pane.readingDraft as NSString).length, length: 0))
+        view.prompt.attach = { [weak self] input in self?.receive(input) }
+        view.onSubmit = { [weak self] in self?.submitReadingPrompt() }
+        view.onOlder = { [weak self] in self?.readConversation(older: true) }
+        view.onPreview = replyDrawer.onPreview
+        view.mini.onReturn = { [weak self] in self?.toggleReading() }
+        drawerDock?.show(wide ? .reply : .none)
+        focusInput()
+        readingTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.readConversation()
+        }
+        readConversation()
+    }
+
+    private func endReading() {
+        guard let reader else { return }
+        readingTimer?.invalidate()
+        readingTimer = nil
+        readingFeed = nil
+        readingPane?.readingDraft = reader.prompt.string
+        readingPane = nil
+        reader.stopMedia()
+        dismissAttachmentPreview()
+        reader.removeFromSuperview()
+        self.reader = nil
+        reader.mini.removeFromSuperview()
+        buttonBar.reading = false
+        drawerDock?.show(.none)
+        terminalArea.autoresizesSubviews = true
+        preferencesDidChange()
+        for tab in tabs where tab.frame != terminalArea.bounds { tab.frame = terminalArea.bounds }
+    }
+
+    private func updateReadingStatus(activity: String? = nil) {
+        guard let reader, let pane = readingPane, pane === activePane else { return }
+        let state = paneActivity(pane)
+        if state == .needsInput || !readingTabs[activeTabIndex] {
+            toggleReading()
+            if state != .needsInput, let waiting = tabPanes[activeTabIndex].first(where: { paneActivity($0) == .needsInput }) {
+                window?.makeFirstResponder(waiting.terminal)
+                syncAttachmentFocus()
+            }
+            return
+        }
+        reader.status(working: state == .working, activity: pane.lastTool ?? activity ?? readingFeed?.activity,
+                      inserted: pane.insertedInTerminal)
+    }
+
+    private func readConversation(older: Bool = false) {
+        guard let reader, let pane = readingPane, let window, window.isVisible,
+              window.occlusionState.contains(.visible), activePane === pane else { return }
+        let screen = pane.terminal.terminalContentSnapshot(region: .history(maximumScrollbackRows: 0))
+        if ReadingMode.needsTerminal(screen) {
+            toggleReading()
+            return
+        }
+        if drawerDock?.occupant == .reply, let screen { reader.mini.capture(screen) }
+        updateReadingStatus()
+        guard self.reader === reader else { return }
+        let codex = pane.isCodex
+        let candidates: [URL]
+        if codex, let file = pane.wrapper?.codexMonitor?.file {
+            candidates = [file]
+        } else if let id = sessionId(for: pane) {
+            let reported = ClaudeStateStore.shared.transcriptPath(forPaneToken: ObjectIdentifier(pane.terminal))
+            candidates = reported.map { [URL(fileURLWithPath: $0)] }
+                ?? Self.transcriptCandidates(sessionId: id, cwd: pane.launchDirectory)
+        } else { return }
+        if readingFeed?.candidates != candidates {
+            reader.display([], codex: codex, hasOlder: false)
+            readingFeed = ReadingFeed(candidates: candidates, codex: codex, directory: pane.launchDirectory)
+        }
+        readingFeed?.update(working: paneActivity(pane) == .working, older: older) { [weak self, weak reader] history in
+            guard let self, let reader, self.reader === reader else { return }
+            reader.display(history.turns, codex: codex, hasOlder: history.hasOlder)
+            self.updateReadingStatus(activity: history.activity)
+        }
+    }
+
+    private func submitReadingPrompt() {
+        guard let pane = readingPane, let reader, activePane === pane, pane.shellPid > 0 else { NSSound.beep(); return }
+        guard paneActivity(pane) != .needsInput, !ReadingMode.needsTerminal(pane.terminal) else { toggleReading(); return }
+        if !pane.attachments.entries.isEmpty { insertAttachments(); return }
+        let text = reader.prompt.string
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pane.insertedInTerminal else { return }
+        let pid = pane.shellPid
+        let session = pane.wrapper?.sessionId
+        reader.prompt.string = ""
+        reader.prompt.undoManager?.removeAllActions()
+        pane.insertedInTerminal = false
+        if ReadingMode.isCommand(text) { toggleReading() }
+        Self.submitPrompt(text, bracketed: true) { [weak self, weak pane] bytes in
+            guard let self, let pane, pane.shellPid == pid, pane.wrapper?.sessionId == session else { return }
+            if bytes.count == 1, self.paneActivity(pane) == .needsInput || ReadingMode.needsTerminal(pane.terminal) {
+                if self.readingPane === pane { self.toggleReading() }
+                return
+            }
+            if let wrapper = pane.wrapper { wrapper.sendInput(bytes: bytes) }
+            else { ClaudeBackend.shared.send(data: bytes) }
+        }
     }
 }

@@ -177,6 +177,12 @@ The first unmodified Return inserts a ready draft into one PTY without submittin
 
 Run the visual check with an existing output folder in `OPUS_RENDER_PROBE` and `swift test --disable-sandbox --filter RenderProbeTests.testRenderAttachments`. The default fixtures are synthetic. Place a decodable movie named `Walkthrough.mov` there to exercise AVFoundation and check the extracted frames, frame rate and audio metadata.
 
+## Reading mode
+
+Both windows route Cmd+Shift+R and the book button to `TerminalContainerView`. Each tab remembers its choice in memory. An overlay covers the active terminal or split, with the selected pane's conversation and its own draft. The terminal area suspends child resizing until the overlay closes. A visible left drawer shows a read-only snapshot of SwiftTerm's live grid. Narrow windows leave that drawer closed until Cmd+Shift+C. Esc, clicking the snapshot or a request for input clears the mode and returns focus to the terminal. The avatar state drives attention and the working footer. Recognizable TUI menu prompts also return control when there is no corresponding hook or rollout event.
+
+`ReadingFeed` reads the pane's drawer source on a utility queue. `ReadingHistory` walks backwards by whole turns, initially twelve, then follows appended complete JSONL records by byte offset. Claude tool calls invalidate earlier commentary. Codex shares the drawer's `CodexRollout` completion rules and groups steering messages with the original prompt. `ReadingView` keeps unchanged rows, uses the drawer's `ReplyPresentation` for each answer and preserves the scroll position when prepending history. Return uses the same delayed submit as the bridge. Pending attachments go through the shelf's insert step first.
+
 ## Reply and Artifacts drawers
 
 Cmd+Shift+C follows the focused pane. `ReplyReader` pairs the last Claude answer with its transcript directory. For Codex, the drawer uses the file already claimed by `CodexBridge`. Its own `CodexRollout` cursor includes earlier turns when a conversation resumes. Only a matching `task_complete` publishes a new answer and directory. Tool commentary, partial lines and interrupted turns leave the prior answer in place.
@@ -185,7 +191,7 @@ Cmd+Shift+A aggregates the tab's panes. Claude hooks and changes to a Codex roll
 
 `ReplyPresentation` keeps the source blocks for copying. It resolves local references outside fenced code against the answer's directory on a utility queue. The two-second refresh reuses the same views whenever text and directory match. ImageIO, AVFoundation, Core Graphics and Quick Look produce previews off the main thread. An in-memory cache checks file size and modification date on reuse. Playback uses a local AVPlayerView with external references disabled and stops on dismissal or answer change. The shelf, reply cards and Artifacts use the shared Quick Look panel.
 
-Set `OPUS_RENDER_PROBE` to an existing output folder and run `swift test --disable-sandbox --filter RenderProbeTests.testRenderMediaReplies` for the three synthetic drawer captures. Only the test uses `ffmpeg` when available to encode the sample. If encoding or decoding is unavailable it supplies the synthetic first frame directly.
+Set `OPUS_RENDER_PROBE` to an existing output folder and run `swift test --disable-sandbox --filter RenderProbeTests.testRenderMediaReplies` for the three synthetic drawer captures and the two reading mode captures (`reading-claude.png` and `reading-codex.png`). Only the test uses `ffmpeg` when available to encode the sample. If encoding or decoding is unavailable it supplies the synthetic first frame directly.
 
 ## Codex tabs and the delegation bridge
 

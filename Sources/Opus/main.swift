@@ -292,6 +292,9 @@ final class TabPane {
 
     let attachments: AttachmentDraft
     var mediaReplies = MediaReplyAutoOpen()
+    var readingDraft = ""
+    var insertedInTerminal = false
+    var lastTool: String?
     var isCodex: Bool { wrapper?.codex != nil }
     var acceptsAttachments: Bool { isCodex || (wrapper?.runsClaude ?? ClaudeBackend.shared.runsClaude) }
     var launchDirectory: String { wrapper?.launchDirectory ?? ClaudeBackend.shared.launchDirectory }
@@ -698,6 +701,7 @@ final class QuickTerminalPanel: NSObject {
             }
         }
 
+        if let result = container.readingKey(ev, mods: mods) { return result ? nil : ev }
         if mods.isEmpty, ev.keyCode == 36 || ev.keyCode == 76, container.handleAttachmentReturn(ev) { return nil }
         // T is key code 17 on AZERTY and QWERTY. Match the physical key
         // because Option can turn the character into a symbol or a dead key.
@@ -869,7 +873,7 @@ final class QuickTerminalPanel: NSObject {
         // takes keyboard focus without activating Opus as the foreground app.
         panel.orderFrontRegardless()
         panel.makeKey()
-        if let terminal = container.activeTerminal { panel.makeFirstResponder(terminal) }
+        container.focusInput()
         visible = true
 
         // CABasicAnimation for slide

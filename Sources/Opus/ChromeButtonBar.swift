@@ -13,12 +13,22 @@ final class ChromeButtonBar: NSView {
     /// A hairline before the first button, for a bar where the buttons
     /// follow other content (one bottom bar).
     var showsLeadingSeparator = false { didSet { leadingSeparator.isHidden = !showsLeadingSeparator } }
+    var onRead: (() -> Void)?
+    var reading = false {
+        didSet {
+            readButton.isActive = reading
+            copyButton.setIcon(reading ? "terminal" : "doc.on.clipboard", label: reading ? "Terminal" : "Copier")
+            copyButton.toolTip = reading ? "Terminal miniature (Cmd+Shift+C)" : "Copier la dernière réponse, bloc par bloc (Cmd+Shift+C)"
+        }
+    }
     var onCopy: (() -> Void)?
     var onArtifacts: (() -> Void)?
     var onKeychain: (() -> Void)?
     /// Built on each click, so its check marks are always current.
     var moreMenu: (() -> NSMenu)?
 
+    private let readButton = ChromeIconButton(symbol: "book", label: "Lecture",
+                                              toolTip: "Mode lecture (Cmd+Shift+R)")
     private let copyButton = ChromeIconButton(symbol: "doc.on.clipboard", label: "Copier",
                                               toolTip: "Copier la dernière réponse, bloc par bloc (Cmd+Shift+C)")
     private let artifactsButton = ChromeIconButton(symbol: "sidebar.trailing", label: "Artifacts",
@@ -31,6 +41,7 @@ final class ChromeButtonBar: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
+        readButton.onPress = { [weak self] _ in self?.onRead?() }
         copyButton.onPress = { [weak self] _ in self?.onCopy?() }
         artifactsButton.onPress = { [weak self] _ in self?.onArtifacts?() }
         keychainButton.onPress = { [weak self] _ in self?.onKeychain?() }
@@ -42,7 +53,7 @@ final class ChromeButtonBar: NSView {
         let separator = Self.makeSeparator()
         leadingSeparator.isHidden = true
 
-        let stack = NSStackView(views: [leadingSeparator, copyButton, artifactsButton, keychainButton, separator, moreButton])
+        let stack = NSStackView(views: [leadingSeparator, readButton, copyButton, artifactsButton, keychainButton, separator, moreButton])
         stack.orientation = .horizontal
         stack.spacing = 2
         stack.setCustomSpacing(10, after: leadingSeparator)
@@ -105,11 +116,7 @@ final class ChromeIconButton: NSView {
         self.toolTip = toolTip
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(label)
-
-        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-        imageView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(config)
+        setIcon(symbol, label: label)
         imageView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(imageView)
         NSLayoutConstraint.activate([
@@ -121,6 +128,14 @@ final class ChromeIconButton: NSView {
         restyle()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func setIcon(_ symbol: String, label: String) {
+        setAccessibilityLabel(label)
+
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+        imageView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(config)
+    }
 
     override func accessibilityPerformPress() -> Bool {
         onPress?(self)

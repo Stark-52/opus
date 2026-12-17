@@ -500,6 +500,9 @@ extension RenderProbeTests {
             try RenderProbe.capture(drawer, size: NSSize(width: 440, height: 1270),
                                     to: "\(out)/reply-\(name).png")
         }
+        for codex in [false, true] {
+            try await renderReading(codex: codex, folder: folder, out: out)
+        }
         var parser = CodexArtifactExtractor(cwd: folder.path)
         let row: [String: Any] = ["type": "event_msg", "timestamp": ISO8601DateFormatter().string(from: Date()),
                                   "payload": ["type": "task_complete", "last_agent_message": answer]]
@@ -515,5 +518,85 @@ extension RenderProbeTests {
         drawer.layoutSubtreeIfNeeded()
         try await Task.sleep(nanoseconds: 1_500_000_000)
         try RenderProbe.snapshot(window, to: "\(out)/artifacts-codex.png")
+    }
+}
+
+extension RenderProbeTests {
+    @MainActor
+    private func renderReading(codex: Bool, folder: URL, out: String) async throws {
+        let name = codex ? "Codex" : "Claude"
+        let size = NSSize(width: 1030, height: 1280)
+        let container = NSView(frame: NSRect(origin: .zero, size: size))
+        let terminal = TerminalView(frame: container.bounds)
+        terminal.nativeBackgroundColor = .clear
+        terminal.nativeForegroundColor = OpusTheme.cream
+        terminal.font = .monospacedSystemFont(ofSize: 17, weight: .regular)
+        let tabs = ChromeTabStrip(frame: .zero)
+        tabs.titles = ["Paysages", "Notes de montage"]
+        tabs.states = [.working, .idle]
+        tabs.codeModes = [false, false]
+        tabs.codexTabs = [codex, !codex]
+        tabs.activeIndex = 0
+        let buttons = ChromeButtonBar(frame: .zero)
+        buttons.reading = true
+        buttons.activeDrawer = .reply
+        let area = NSView()
+        let chrome = ChromeViews(top: ChromeBar(edge: .minY), bottom: ChromeBar(edge: .maxY),
+                                 tabs: tabs, buttons: buttons, status: ChromeStatusView(frame: .zero), terminal: area)
+        _ = ChromeArrangement.arrange(chrome, in: container, layout: .toolbarAndStatus)
+        let drawer = ReplyDrawerView(frame: .zero)
+        drawer.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(drawer)
+        NSLayoutConstraint.activate([
+            drawer.topAnchor.constraint(equalTo: chrome.top.bottomAnchor),
+            drawer.bottomAnchor.constraint(equalTo: area.bottomAnchor),
+            drawer.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            drawer.widthAnchor.constraint(equalToConstant: 340)
+        ])
+        let window = RenderProbe.present(container, size: size)
+        defer { window.close() }
+        container.layoutSubtreeIfNeeded()
+        terminal.frame = area.bounds
+        terminal.autoresizingMask = [.width, .height]
+        area.addSubview(terminal)
+        let original = terminal.terminalDimensions
+        let reader = ReadingView(frame: .zero)
+        reader.install(in: container, terminalArea: area, topBar: chrome.top, replyDrawer: drawer, wide: true)
+        window.setContentSize(NSSize(width: 940, height: 900))
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(terminal.terminalDimensions, original)
+        window.setContentSize(size)
+        container.layoutSubtreeIfNeeded()
+        let prompts = ["Dessine un paysage de montagne au lever du soleil.",
+                       "Anime le passage du jour à la nuit et résume les formats.",
+                       "Vérifie le fondu sur les dernières images."]
+        let answers = [
+            "**La lumière du matin** découpe les crêtes en quatre plans.\n\n![Aube](<Soleil levant.png>)",
+            "## Du matin au crépuscule\nLe soleil disparaît derrière le relief et les étoiles apparaissent.\n\n[Film](Crépuscule.mp4)\n\n| Export | Format | Usage |\n| --- | --- | --- |\n| **Aube** | PNG | Couverture |\n| Crépuscule | H.264 | Boucle de 4 s |"
+        ]
+        let turns = prompts.enumerated().map { index, prompt -> ReadingTurn in
+            var turn = ReadingTurn(id: UInt64(index), prompt: prompt, directory: folder.path, actions: index + 2)
+            if index < answers.count { turn.publish(answers[index]) }
+            return turn
+        }
+        let marker = codex ? "›" : "❯"
+        var lines = ["\u{1B}[36m\(name)   ·   Paysages\u{1B}[0m", ""]
+        for (index, prompt) in prompts.enumerated() {
+            lines += ["\(marker) \(prompt)", "", "  \u{1B}[32m●\u{1B}[0m Read scene.json", "  \u{1B}[32m●\u{1B}[0m Render frame", ""]
+            if index < answers.count { lines += answers[index].components(separatedBy: "\n") + [""] }
+        }
+        lines.append("\u{1B}[36m  ●  Vérification des images…\u{1B}[0m")
+        terminal.feed(text: lines.joined(separator: "\r\n"))
+        reader.prompt.string = "Ajoute une seconde de pause à la fin."
+        reader.display(turns, codex: codex, hasOlder: false)
+        reader.status(working: true, activity: "Vérification des dernières images", inserted: false)
+        for card in reader.cards { await card.loading?.value }
+        XCTAssertEqual(reader.cards.count, 2)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(terminal.visibleRowsText(0..<terminal.terminalDimensions.rows).joined().contains("Paysages"))
+        XCTAssertEqual(terminal.frame.width, size.width - 28, accuracy: 1)
+        reader.mini.capture(try XCTUnwrap(terminal.terminalContentSnapshot(region: .history(maximumScrollbackRows: 0))))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try RenderProbe.snapshot(window, to: "\(out)/reading-\(name.lowercased()).png")
     }
 }

@@ -113,6 +113,7 @@ final class OpusPreferences {
         static let editorCommand          = "opus.editorCommand"
         // Context meter (Task 2, v1.4.2 follow-up)
         static let contextLimitTokens     = "opus.contextLimitTokens"
+        static let startInReadingMode    = "opus.startInReadingMode"
         static let autoShowMediaReplies   = "opus.autoShowMediaReplies"
         static let replyDrawerWidth       = "opus.replyDrawerWidth"
         static let artifactsDrawerWidth   = "opus.artifactsDrawerWidth"
@@ -220,6 +221,11 @@ final class OpusPreferences {
     var notifyOnBell: Bool {
         get { defaults.object(forKey: K.notifyOnBell) == nil ? true : defaults.bool(forKey: K.notifyOnBell) }
         set { write(K.notifyOnBell, newValue) }
+    }
+
+    var startInReadingMode: Bool {
+        get { defaults.bool(forKey: K.startInReadingMode) }
+        set { write(K.startInReadingMode, newValue) }
     }
 
     var autoShowMediaReplies: Bool {

@@ -100,6 +100,7 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
                 if container.handleArtifactsHorizontalArrow(ev.keyCode == 124 ? 1 : -1) { return nil }
             }
         }
+        if let result = container.readingKey(ev, mods: mods) { return result ? nil : ev }
         if mods.isEmpty, ev.keyCode == 36 || ev.keyCode == 76, container.handleAttachmentReturn(ev) { return nil }
         // T is key code 17 on AZERTY and QWERTY. Match the physical key
         // because Option can turn the character into a symbol or a dead key.

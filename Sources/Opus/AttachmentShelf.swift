@@ -233,8 +233,8 @@ private final class AttachmentCard: NSView {
 
 extension TerminalContainerView: QLPreviewPanelDataSource {
     func previewAttachment(_ url: URL) {
-        guard let panel = QLPreviewPanel.shared(), let terminal = activeTerminal else { return }
-        window?.makeFirstResponder(terminal)
+        guard let panel = QLPreviewPanel.shared(), activeTerminal != nil else { return }
+        focusInput()
         previewURL = url
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
             guard self?.previewURL == url else { return }

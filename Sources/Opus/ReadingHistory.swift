@@ -1,0 +1,316 @@
+import Foundation
+import OpusSecretsKit
+import SwiftTerm
+
+struct ReadingTurn {
+    let id: UInt64
+    var prompt: String
+    var directory: String
+    var actions = 0
+    var answer: ReplyPresentation?
+    var revision = UUID()
+
+    mutating func publish(_ text: String?) {
+        guard let text, !text.isEmpty, text != answer?.text else { return }
+        answer = ReplyPresentation(text: text, cwd: directory)
+        revision = UUID()
+    }
+}
+
+struct ReadingHistory {
+    let codex: Bool
+    let directory: String
+    private(set) var turns: [ReadingTurn] = []
+    private(set) var activity: String?
+    private(set) var offset: UInt64 = 0
+    private var start: UInt64 = 0
+    private var inode: UInt64?
+    private var pending: [String] = []
+    private var unpublished = false
+    private var userEvents = false
+    private var rollout = CodexRollout()
+    var hasOlder: Bool { start > 0 }
+
+    init(codex: Bool, directory: String) {
+        self.codex = codex
+        self.directory = directory
+    }
+
+    private typealias Object = [String: Any]
+    private struct Record {
+        let position: UInt64
+        let row: Object
+        let prompt: String?
+        let starts: Bool
+
+        init?(_ bytes: Data, at position: UInt64, codex: Bool) {
+            guard let row = try? JSONSerialization.jsonObject(with: bytes) as? Object,
+                  let type = row["type"] as? String else { return nil }
+            self.position = position
+            self.row = row
+            if codex {
+                guard let payload = row["payload"] as? Object else { return nil }
+                let event = payload["type"] as? String ?? ""
+                if type == "response_item" {
+                    guard ["message", "function_call", "custom_tool_call"].contains(event) else { return nil }
+                } else if type == "event_msg" {
+                    guard ["task_started", "task_complete", "turn_aborted", "agent_message", "user_message"].contains(event) else { return nil }
+                } else if type != "session_meta" && type != "turn_context" { return nil }
+                starts = type == "event_msg" && payload["type"] as? String == "task_started"
+                prompt = nil
+            } else {
+                guard type == "assistant" || type == "user", row["isSidechain"] as? Bool != true, row["isMeta"] as? Bool != true,
+                      let message = row["message"] as? Object else { return nil }
+                let content = message["content"]
+                let blocks = content as? [Object] ?? []
+                starts = type == "user" && !blocks.contains { $0["type"] as? String == "tool_result" }
+                prompt = starts ? (content as? String ?? blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")) : nil
+            }
+        }
+    }
+
+    // Stop exactly at a prompt so a tool result spanning a page boundary
+    // can never detach the answer from its question.
+    private mutating func page(_ file: FileHandle, before end: UInt64, count: Int) throws {
+        var records: [Record] = []
+        var cursor = end
+        var fragment = Data()
+        var remaining = count
+        start = 0
+        scan: while cursor > 0 {
+            let size = Int(min(cursor, 128 * 1024))
+            cursor -= UInt64(size)
+            try file.seek(toOffset: cursor)
+            var data = try file.read(upToCount: size) ?? Data()
+            data.append(fragment)
+            let first = cursor == 0 ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
+            fragment = data.prefix(first)
+            for line in data[first...].split(separator: 10).reversed() {
+                let position = cursor + UInt64(line.startIndex)
+                guard let record = Record(line, at: position, codex: codex) else { continue }
+                records.append(record)
+                if record.starts {
+                    remaining -= 1
+                    if remaining == 0 {
+                        start = position
+                        break scan
+                    }
+                }
+            }
+        }
+        // Resumed tabs can launch in a different directory. Older rollouts
+        // sometimes give the working directory only in their first record.
+        if codex && start > 0 {
+            try file.seek(toOffset: 0)
+            if let header = try file.read(upToCount: 65536), let end = header.firstIndex(of: 10),
+               let meta = Record(header[..<end], at: 0, codex: true), meta.row["type"] as? String == "session_meta" {
+                rollout.consume(meta.row)
+            }
+        }
+        for record in records.reversed() { consume(record) }
+    }
+
+    mutating func read(_ url: URL, older: Bool = false, working: Bool, pageSize: Int = 12) throws {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+        let size = UInt64(info.st_size)
+        if inode != info.st_ino || size < offset {
+            self = ReadingHistory(codex: codex, directory: directory)
+            inode = info.st_ino
+        }
+        if offset == size && !older {
+            if !working { finishClaude() }
+            return
+        }
+        if older && hasOlder {
+            var history = ReadingHistory(codex: codex, directory: directory)
+            try history.page(file, before: start, count: pageSize)
+            history.finishClaude()
+            turns.insert(contentsOf: history.turns, at: 0)
+            start = history.start
+        }
+        if offset == 0 {
+            var cursor = size
+            while cursor > 0 {
+                let length = min(cursor, 65536)
+                cursor -= length
+                try file.seek(toOffset: cursor)
+                if let chunk = try file.read(upToCount: Int(length)), let nl = chunk.lastIndex(of: 10) {
+                    offset = cursor + UInt64(nl + 1)
+                    break
+                }
+            }
+            try page(file, before: offset, count: pageSize)
+        } else if size > offset {
+            try file.seek(toOffset: offset)
+            let data = try file.read(upToCount: Int(size - offset)) ?? Data()
+            if let nl = data.lastIndex(of: 10) {
+                for line in data[...nl].split(separator: 10) {
+                    if let record = Record(line, at: offset + UInt64(line.startIndex), codex: codex) { consume(record) }
+                }
+                offset += UInt64(nl + 1)
+            }
+        }
+        if !working { finishClaude() }
+    }
+
+    private mutating func finishClaude() {
+        guard unpublished, !pending.isEmpty else { return }
+        unpublished = false
+        turns[turns.count - 1].publish(pending.joined(separator: "\n\n"))
+    }
+
+    private mutating func consume(_ record: Record) {
+        let row = record.row
+        if record.starts {
+            finishClaude()
+            pending = []
+            userEvents = false
+            activity = nil
+            let prompt = SecretRedactor.redactCredentialPatterns(record.prompt ?? "")
+            turns.append(ReadingTurn(id: record.position, prompt: prompt, directory: row["cwd"] as? String ?? directory))
+        }
+        if codex {
+            let previousTurn = rollout.turn
+            rollout.consume(row)
+            guard let i = turns.indices.last, previousTurn != nil || rollout.turn != nil else { return }
+            let payload = row["payload"] as? Object ?? [:]
+            let type = payload["type"] as? String
+            if row["type"] as? String == "event_msg", type == "user_message", let text = payload["message"] as? String {
+                if !userEvents { turns[i].prompt = "" }
+                userEvents = true
+                addPrompt(text, to: i)
+            } else if row["type"] as? String == "response_item" {
+                if type == "message", !userEvents, payload["role"] as? String == "user",
+                   let content = payload["content"] as? [Object] {
+                    let text = content.filter { $0["type"] as? String == "input_text" }
+                        .compactMap { $0["text"] as? String }.joined(separator: "\n")
+                    if !text.hasPrefix("# AGENTS.md"), !text.hasPrefix("<environment_context>"),
+                       !text.hasPrefix("<permissions instructions>") { addPrompt(text, to: i) }
+                } else if type == "function_call" || type == "custom_tool_call" {
+                    action(payload["name"] as? String, at: i)
+                }
+            }
+            if type == "task_complete", rollout.turn == nil, let previousTurn,
+               let completion = rollout.completion, completion.turn == previousTurn {
+                turns[i].directory = rollout.replyDirectory ?? directory
+                turns[i].publish(completion.text)
+            }
+            return
+        }
+        guard let i = turns.indices.last else { return }
+        if row["type"] as? String == "assistant", let message = row["message"] as? Object,
+                  let blocks = message["content"] as? [Object] {
+            let tools = blocks.filter { $0["type"] as? String == "tool_use" }
+            if !tools.isEmpty {
+                pending = []
+                for tool in tools { action(tool["name"] as? String, at: i) }
+                if turns[i].answer != nil { turns[i].answer = nil; turns[i].revision = UUID() }
+            } else {
+                turns[i].directory = row["cwd"] as? String ?? turns[i].directory
+                let texts = blocks.filter { $0["type"] as? String == "text" }
+                    .compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                pending += texts
+                if !texts.isEmpty { unpublished = true }
+                if message["stop_reason"] as? String == "end_turn" { finishClaude() }
+            }
+        } else if !record.starts, row["type"] as? String == "user" {
+            pending = []
+        }
+    }
+
+    private mutating func addPrompt(_ text: String, to index: Int) {
+        guard !text.isEmpty else { return }
+        let prefix = turns[index].prompt.isEmpty ? "" : "\n"
+        turns[index].prompt += prefix + SecretRedactor.redactCredentialPatterns(text)
+        turns[index].revision = UUID()
+    }
+
+    private mutating func action(_ name: String?, at index: Int) {
+        turns[index].actions += 1
+        turns[index].revision = UUID()
+        activity = name
+    }
+}
+
+enum ReadingMode {
+    static func isCommand(_ text: String) -> Bool {
+        text.range(of: #"^/[\w-]+(?:\s|$)"#, options: .regularExpression) != nil
+    }
+
+    static func needsTerminal(_ terminal: TerminalView) -> Bool {
+        needsTerminal(terminal.terminalContentSnapshot(region: .history(maximumScrollbackRows: 0)))
+    }
+
+    static func needsTerminal(_ screen: TerminalContentSnapshot?) -> Bool {
+        guard let screen else { return false }
+        return needsTerminal(screen.rows.suffix(14).map(\.text))
+    }
+
+    static func needsTerminal(_ lines: [String]) -> Bool {
+        let bottom = lines.suffix(14).joined(separator: "\n").lowercased()
+        let choice = bottom.contains("enter to select") || bottom.contains("enter to confirm")
+            || bottom.contains("enter to submit") || bottom.contains("enter to accept")
+        return (choice && (bottom.contains("esc") || bottom.contains("↑")))
+            || bottom.contains("do you trust the contents of this directory")
+            || bottom.contains("press enter to continue")
+            || bottom.contains("enter to confirm") && bottom.contains("cancel")
+            || bottom.contains("would you like to run the following command?")
+            || bottom.contains("esc to cancel · tab to amend")
+    }
+
+    static func shouldRead(preferred: Bool, supported: Bool, activity: PaneActivity, picker: Bool) -> Bool {
+        preferred && supported && activity != .needsInput && !picker
+    }
+}
+
+@MainActor
+final class ReadingFeed {
+    private var history: ReadingHistory
+    private var busy = false
+    private var olderRequested = false
+    let candidates: [URL]
+    private var resolved: URL?
+    var activity: String? { history.activity }
+
+    init(candidates: [URL], codex: Bool, directory: String) {
+        self.candidates = candidates
+        history = ReadingHistory(codex: codex, directory: directory)
+    }
+
+    func update(working: Bool, older: Bool, apply: @escaping (ReadingHistory) -> Void) {
+        olderRequested = olderRequested || older
+        guard !busy else { return }
+        busy = true
+        let previous = history
+        let prepend = olderRequested
+        olderRequested = false
+        DispatchQueue.global(qos: .utility).async { [weak self, candidates, resolved] in
+            let file = resolved ?? candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+            var next = previous
+            let result: ReadingHistory?
+            do {
+                guard let file else { throw CocoaError(.fileNoSuchFile) }
+                try next.read(file, older: prepend, working: working)
+                result = next
+            } catch {
+                result = nil
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                self.resolved = result == nil ? nil : file
+                if let result {
+                    self.history = result
+                    if prepend || result.offset != previous.offset || result.turns.last?.revision != previous.turns.last?.revision {
+                        apply(result)
+                    }
+                }
+                if self.olderRequested { self.update(working: working, older: true, apply: apply) }
+            }
+        }
+    }
+}

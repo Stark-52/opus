@@ -84,8 +84,12 @@ struct CodexRollout {
     }
 
     private mutating func consume(_ line: Data) {
-        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let payload = row["payload"] as? [String: Any] else { return }
+        guard let row = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        consume(row)
+    }
+
+    mutating func consume(_ row: [String: Any]) {
+        guard let payload = row["payload"] as? [String: Any] else { return }
         if let kind = row["type"] as? String, ["session_meta", "turn_context"].contains(kind),
            let directory = payload["cwd"] as? String, directory.hasPrefix("/") {
             cwd = directory

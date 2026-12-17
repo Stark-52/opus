@@ -24,6 +24,7 @@ final class SettingsWindowController: NSWindowController {
     private var loginItemCheckbox: NSButton?
     private var confirmRestartCheckbox: NSButton?
     private var notifyOnBellCheckbox: NSButton?
+    private var readingCheckbox: NSButton?
     private var mediaRepliesCheckbox: NSButton?
     private var fontSizeField: NSTextField?
     private var fontSizeStepper: NSStepper?
@@ -34,7 +35,7 @@ final class SettingsWindowController: NSWindowController {
 
     private convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 530),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -208,6 +209,10 @@ final class SettingsWindowController: NSWindowController {
         )
         mediaCheckbox.state = OpusPreferences.shared.autoShowMediaReplies ? .on : .off
         self.mediaRepliesCheckbox = mediaCheckbox
+        let reading = NSButton(checkboxWithTitle: "Start new tabs in reading mode",
+                               target: self, action: #selector(onReadingToggled(_:)))
+        reading.state = OpusPreferences.shared.startInReadingMode ? .on : .off
+        readingCheckbox = reading
 
         // — Send to Claude template (Cmd+Ctrl+S, v1.6 backlog Task 2) —
         let sendTemplateLabel = makeFieldLabel("Send to Claude template")
@@ -221,7 +226,7 @@ final class SettingsWindowController: NSWindowController {
 
         for v in [cmdLabel, cmdPopup, customField, skipCheckbox, skipHint, resumeCheckbox,
                   cwdLabel, cwdField, cwdPickBtn, confirmCheckbox, loginCheckbox, loginError,
-                  notifyCheckbox, mediaCheckbox, sendTemplateLabel, sendTemplateField] {
+                  notifyCheckbox, mediaCheckbox, reading, sendTemplateLabel, sendTemplateField] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -279,7 +284,9 @@ final class SettingsWindowController: NSWindowController {
             mediaCheckbox.leadingAnchor.constraint(equalTo: cmdPopup.leadingAnchor),
             mediaCheckbox.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -20),
 
-            sendTemplateLabel.topAnchor.constraint(equalTo: mediaCheckbox.bottomAnchor, constant: 24),
+            reading.topAnchor.constraint(equalTo: mediaCheckbox.bottomAnchor, constant: 10),
+            reading.leadingAnchor.constraint(equalTo: cmdPopup.leadingAnchor),
+            sendTemplateLabel.topAnchor.constraint(equalTo: reading.bottomAnchor, constant: 24),
             sendTemplateLabel.leadingAnchor.constraint(equalTo: cmdLabel.leadingAnchor),
             sendTemplateLabel.widthAnchor.constraint(equalToConstant: 180),
             sendTemplateField.centerYAnchor.constraint(equalTo: sendTemplateLabel.centerYAnchor),
@@ -606,6 +613,10 @@ final class SettingsWindowController: NSWindowController {
         OpusPreferences.shared.notifyOnBell = (sender.state == .on)
     }
 
+    @objc private func onReadingToggled(_ sender: NSButton) {
+        OpusPreferences.shared.startInReadingMode = sender.state == .on
+    }
+
     @objc private func onMediaRepliesToggled(_ sender: NSButton) {
         OpusPreferences.shared.autoShowMediaReplies = (sender.state == .on)
     }
@@ -710,6 +721,7 @@ final class SettingsWindowController: NSWindowController {
         // The restart alert's "Don't ask again" can flip this behind our back.
         confirmRestartCheckbox?.state = OpusPreferences.shared.confirmRestart ? .on : .off
         notifyOnBellCheckbox?.state = OpusPreferences.shared.notifyOnBell ? .on : .off
+        readingCheckbox?.state = OpusPreferences.shared.startInReadingMode ? .on : .off
         mediaRepliesCheckbox?.state = OpusPreferences.shared.autoShowMediaReplies ? .on : .off
         sendToClaudeTemplateField?.stringValue = OpusPreferences.shared.sendToClaudeTemplate
         fontSizeField?.stringValue = String(Int(OpusPreferences.shared.fontSize))
