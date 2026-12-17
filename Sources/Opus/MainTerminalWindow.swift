@@ -175,8 +175,6 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
         if mods == [.command, .shift], ev.charactersIgnoringModifiers?.lowercased() == "p" {
             container.toggleClaudeHistory(); return nil
         }
-        // Cmd+Shift+C — toggle the reply drawer: Claude's latest answer
-        // with a copy button per block. "C" for Copier.
         if mods == [.command, .shift], ev.charactersIgnoringModifiers?.lowercased() == "c" {
             container.toggleReplyDrawer(); return nil
         }

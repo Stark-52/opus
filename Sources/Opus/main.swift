@@ -292,6 +292,7 @@ final class TabPane {
 
     let attachments: AttachmentDraft
     var mediaReplies = MediaReplyAutoOpen()
+    var readingFeed: ReadingFeed?
     var readingDraft = ""
     var insertedInTerminal = false
     var lastTool: String?
@@ -793,9 +794,6 @@ final class QuickTerminalPanel: NSObject {
            ev.charactersIgnoringModifiers?.lowercased() == "p" {
             container.toggleClaudeHistory(); return nil
         }
-        // Cmd+Shift+C — toggle the reply drawer: Claude's latest answer
-        // with a copy button per block. "C" for Copier; no other Cmd+Shift
-        // letter in this handler takes it.
         if mods == [.command, .shift],
            ev.charactersIgnoringModifiers?.lowercased() == "c" {
             container.toggleReplyDrawer(); return nil

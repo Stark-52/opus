@@ -65,8 +65,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var drawerDock: DrawerDock?
     private var artifactsDrawer: ArtifactsDrawerView!
     private var replyDrawerTimer: Timer?
-    private var replyDrawerGeneration = 0
-    private var replyDrawerRefreshInFlight = false
     private var artifactsGeneration = 0
     private var artifactsRefreshInFlight = false
     /// One read offset per session, because a tab can hold several panes
@@ -118,7 +116,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var reader: ReadingView?
     private weak var readingPane: TabPane?
     private var readingTimer: Timer?
-    private var readingFeed: ReadingFeed?
     private var tabs: [NSView] = []
     private var tabPanes: [[TabPane]] = []
     private var tabActivePaneIndex: [Int] = []
@@ -311,6 +308,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             self.previewFromReply = false
             self.dismissAttachmentPreview()
         }
+        drawer.onOlder = { [weak self] in self?.refreshReplyDrawer(older: true) }
         replyDrawer = drawer
 
         // Artifacts drawer (Task 8), second occupant of the dock, built
@@ -378,7 +376,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
                 self.buttonBar.activeDrawer = occupant
                 self.activePane?.mediaReplies.dismiss()
                 if occupant == .reply && self.reader == nil {
-                    if !self.openingPreparedReply { self.refreshReplyDrawer() }
+                    self.replyDrawer.followLatest()
+                    self.refreshReplyDrawer()
                     self.startReplyDrawerTimer()
                 } else {
                     self.stopReplyDrawerTimer()
@@ -771,8 +770,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         refreshArtifacts()
     }
 
-    private var openingPreparedReply = false
-
     private var dockFree: Bool {
         guard let drawerDock else { return false }
         return drawerDock.occupant == .none && swipeTarget == nil
@@ -798,68 +795,17 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
                                                dockFree: self.dockFree, hasMedia: presentation != nil,
                                                session: session, enabled: OpusPreferences.shared.autoShowMediaReplies),
                       let presentation else { return }
-                self.replyDrawerGeneration += 1
-                self.replySession = session
-                self.replyCursor = pane.wrapper?.codexMonitor?.rollout ?? CodexRollout()
                 self.replyDrawer.isCodex = pane.isCodex
-                self.replyDrawer.show(presentation, newTurn: true)
-                self.openingPreparedReply = true
+                self.replyDrawer.show(presentation)
                 self.drawerDock?.show(.reply)
-                self.openingPreparedReply = false
             }
         }
     }
 
-    // The bridge skips history on resume, but the drawer needs the last answer from that history.
-    private var replyCursor = CodexRollout()
-    private var replySession: String?
-    private var replyPending = false
-
-    private func refreshReplyDrawer() {
+    private func refreshReplyDrawer(older: Bool = false) {
         guard reader == nil, drawerDock?.occupant == .reply || swipeTarget == .reply else { return }
-        let source = activePane.flatMap(drawerSource)
-        replyDrawer.isCodex = source?.isCodex == true
-        if source?.sessionId != replySession {
-            replySession = source?.sessionId
-            replyDrawerGeneration += 1
-            replyCursor = CodexRollout()
-            replyDrawer.reply = nil
-        }
-        guard let source, let url = source.transcriptURL else { return }
-        guard !replyDrawerRefreshInFlight else { replyPending = true; return }
-        let generation = replyDrawerGeneration
-        let cursor = replyCursor
-        let previous = replyDrawer.presentation
-        replyDrawerRefreshInFlight = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            var next = cursor
-            var directory = source.cwd
-            let answer: String?
-            if source.isCodex {
-                try? next.read(url)
-                answer = next.latestReply
-                directory = next.replyDirectory ?? directory
-            } else {
-                answer = ReplyReader.lastReply(directory: { directory = $0 }) { budget in
-                    Self.readTranscriptTail(url: url, budget: budget)
-                }
-            }
-            let update = previous.text == answer && previous.cwd == directory
-                ? nil : ReplyPresentation(text: answer, cwd: directory)
-            let result = next
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.replyDrawerRefreshInFlight = false
-                if self.replyDrawerGeneration == generation {
-                    self.replyCursor = result
-                    if let update { self.replyDrawer.show(update) }
-                }
-                if self.replyPending {
-                    self.replyPending = false
-                    self.refreshReplyDrawer()
-                }
-            }
-        }
+        guard let pane = activePane else { replyDrawer.reset(); return }
+        refreshHistory(for: pane, in: replyDrawer, older: older)
     }
 
     private var codexExtractors: [String: CodexArtifactExtractor] = [:]
@@ -3126,10 +3072,8 @@ extension TerminalContainerView {
         closeFindBarIfOpen()
         broadcastArmed = false
         pane.mediaReplies.dismiss()
-        replyDrawerGeneration += 1
         stopReplyDrawerTimer()
-        replyDrawer.stopMedia()
-        replyDrawer.reply = nil
+        replyDrawer.reset()
         let view = ReadingView(frame: .zero)
         reader = view
         readingPane = pane
@@ -3156,7 +3100,6 @@ extension TerminalContainerView {
         guard let reader else { return }
         readingTimer?.invalidate()
         readingTimer = nil
-        readingFeed = nil
         readingPane?.readingDraft = reader.prompt.string
         readingPane = nil
         reader.stopMedia()
@@ -3182,7 +3125,7 @@ extension TerminalContainerView {
             }
             return
         }
-        reader.status(working: state == .working, activity: pane.lastTool ?? activity ?? readingFeed?.activity,
+        reader.status(working: state == .working, activity: pane.lastTool ?? activity ?? pane.readingFeed?.activity,
                       inserted: pane.insertedInTerminal)
     }
 
@@ -3197,6 +3140,10 @@ extension TerminalContainerView {
         if drawerDock?.occupant == .reply, let screen { reader.mini.capture(screen) }
         updateReadingStatus()
         guard self.reader === reader else { return }
+        refreshHistory(for: pane, in: reader, older: older)
+    }
+
+    private func refreshHistory(for pane: TabPane, in view: ConversationView, older: Bool) {
         let codex = pane.isCodex
         let candidates: [URL]
         if codex, let file = pane.wrapper?.codexMonitor?.file {
@@ -3205,15 +3152,25 @@ extension TerminalContainerView {
             let reported = ClaudeStateStore.shared.transcriptPath(forPaneToken: ObjectIdentifier(pane.terminal))
             candidates = reported.map { [URL(fileURLWithPath: $0)] }
                 ?? Self.transcriptCandidates(sessionId: id, cwd: pane.launchDirectory)
-        } else { return }
-        if readingFeed?.candidates != candidates {
-            reader.display([], codex: codex, hasOlder: false)
-            readingFeed = ReadingFeed(candidates: candidates, codex: codex, directory: pane.launchDirectory)
+        } else {
+            if view.feed != nil { view.reset() }
+            pane.readingFeed = nil
+            return
         }
-        readingFeed?.update(working: paneActivity(pane) == .working, older: older) { [weak self, weak reader] history in
-            guard let self, let reader, self.reader === reader else { return }
-            reader.display(history.turns, codex: codex, hasOlder: history.hasOlder)
-            self.updateReadingStatus(activity: history.activity)
+        if pane.readingFeed?.candidates != candidates {
+            pane.readingFeed = ReadingFeed(candidates: candidates, codex: codex, directory: pane.launchDirectory)
+        }
+        guard let feed = pane.readingFeed else { return }
+        view.attach(feed)
+        feed.update(working: paneActivity(pane) == .working, older: older) { [weak self, weak pane, weak feed] history in
+            guard let self, let pane, let feed, pane === self.activePane, pane.readingFeed === feed else { return }
+            // The user can swap views while an older page is being read.
+            if let reader = self.reader, reader.feed === feed {
+                reader.present(history)
+                self.updateReadingStatus(activity: history.activity)
+            } else if self.reader == nil, self.replyDrawer.feed === feed {
+                self.replyDrawer.present(history)
+            }
         }
     }
 

@@ -1,52 +1,16 @@
 import AppKit
 import OpusArtifactsKit
 
-final class ReplyDrawerView: NSView {
+final class ReplyDrawerView: ConversationView {
     static let width: CGFloat = DrawerGeometry.width(for: .reply)
 
     /// Where the copy buttons write. Tests swap in a pasteboard of their own.
     static var pasteboard: NSPasteboard = .general
 
-    var onPreview: ((URL) -> Void)?
-    var onDismiss: (() -> Void)?
-    var isCodex = false {
-        didSet {
-            guard oldValue != isCodex else { return }
-            header.stringValue = isCodex ? "Réponse · Codex" : "Réponse · Claude"
-            emptyAvatar.isHidden = isCodex || !blocks.isEmpty
-        }
-    }
-
-    private(set) var presentation = ReplyPresentation(text: nil)
-    // Copying the terminal's hard wraps or a preview's caption would lose the original prose and paths.
-    private var blocks: [ReplyBlock] { presentation.blocks }
-    var reply: String? {
-        get { presentation.text }
-        set { show(ReplyPresentation(text: newValue)) }
-    }
-
-    func show(_ next: ReplyPresentation, newTurn: Bool = false) {
-        guard newTurn || next.text != presentation.text || next.cwd != presentation.cwd else { return }
-        stopMedia()
-        presentation = next
-        rebuild()
-    }
-
-    var mediaViews: [ReplyMediaView] { stack.arrangedSubviews.compactMap { $0 as? ReplyMediaView } }
-
-    func stopMedia() {
-        for card in mediaViews { card.stop() }
-        onDismiss?()
-    }
-
-    private let header = NSTextField(labelWithString: "Réponse · Claude")
-    private let copyAllButton = CopyButton(title: "Tout copier")
-    private let emptyLabel = NSTextField(labelWithString: "Pas encore de réponse dans cette session")
-    /// Claude pondering its first reply, above `emptyLabel`.
-    private let emptyAvatar = ClaudeAvatarView()
-    private let scrollView = NSScrollView(frame: .zero)
-    private let documentView = FlippedView()
-    private let stack = NSStackView()
+    var isCodex = false
+    private var prepared: ReadingTurn?
+    private var pendingPrompt: UInt64?
+    var mediaViews: [ReplyMediaView] { cards }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -59,91 +23,60 @@ final class ReplyDrawerView: NSView {
         layer?.maskedCorners = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
         layer?.masksToBounds = true
 
-        header.font = .systemFont(ofSize: 12, weight: .medium)
-        header.textColor = OpusTheme.cream(0.95)
-        header.translatesAutoresizingMaskIntoConstraints = false
-
-        copyAllButton.translatesAutoresizingMaskIntoConstraints = false
-        copyAllButton.toolTip = "Copier toute la réponse, avec sa mise en forme"
-        copyAllButton.onCopy = { [weak self] in self?.blocks ?? [] }
-
-        emptyLabel.font = .systemFont(ofSize: 12)
-        emptyLabel.textColor = OpusTheme.cream(0.45)
-        emptyLabel.alignment = .center
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 4, left: OpusTheme.insetPanel, bottom: OpusTheme.insetPanel,
-                                        right: OpusTheme.insetPanel)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        documentView.translatesAutoresizingMaskIntoConstraints = false
-        documentView.addSubview(stack)
-
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.documentView = documentView
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-
-        addSubview(header)
-        addSubview(copyAllButton)
-        addSubview(scrollView)
-        addSubview(emptyLabel)
-        emptyAvatar.color = OpusTheme.cream(0.35)
-        emptyAvatar.pose = { ClaudeAvatar.pondering(time: $0) }
-        emptyAvatar.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(emptyAvatar)
-
-        let clip = scrollView.contentView
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor, constant: OpusTheme.insetPanel),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: OpusTheme.insetPanel),
-
-            copyAllButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            copyAllButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -OpusTheme.insetPanel),
-            copyAllButton.leadingAnchor.constraint(greaterThanOrEqualTo: header.trailingAnchor, constant: OpusTheme.controlGap),
-
-            scrollView.topAnchor.constraint(equalTo: header.bottomAnchor, constant: OpusTheme.controlGap),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -OpusTheme.controlGap),
-
-            documentView.topAnchor.constraint(equalTo: clip.topAnchor),
-            documentView.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-            documentView.widthAnchor.constraint(equalTo: clip.widthAnchor),
-
-            stack.topAnchor.constraint(equalTo: documentView.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
-
-            emptyLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            emptyAvatar.centerXAnchor.constraint(equalTo: centerXAnchor),
-            emptyAvatar.bottomAnchor.constraint(equalTo: emptyLabel.topAnchor, constant: -10),
-            emptyAvatar.widthAnchor.constraint(equalToConstant: 48),
-            emptyAvatar.heightAnchor.constraint(equalToConstant: 48),
-            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
-            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: OpusTheme.insetPanel),
-            emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -OpusTheme.insetPanel),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor, constant: -2 * OpusTheme.insetPanel)
         ])
-        rebuild()
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    private func rebuild() {
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let isEmpty = blocks.isEmpty
-        emptyLabel.isHidden = !isEmpty
-        emptyAvatar.isHidden = isCodex || !isEmpty
-        scrollView.isHidden = isEmpty
-        copyAllButton.isHidden = isEmpty
+    required init?(coder: NSCoder) { fatalError() }
 
-        presentation.populate(stack, inset: OpusTheme.insetPanel, preview: onPreview,
-                              stop: { [weak self] in self?.stopMedia() })
-        // A new answer starts at its top, not wherever the last one was left.
-        documentView.scroll(.zero)
+    var reply: String? {
+        get { prepared?.answer?.text }
+        set {
+            if let newValue { show(ReplyPresentation(text: newValue)) }
+            else { reset() }
+        }
+    }
+
+    override func reset() {
+        prepared = nil
+        pendingPrompt = nil
+        super.reset()
+    }
+
+    // A Stop hook can arrive before its final transcript line. Keep its
+    // media visible until the history can replace it with the complete turn.
+    func show(_ next: ReplyPresentation) {
+        guard prepared?.answer?.text != next.text || prepared?.answer?.cwd != next.cwd else { return }
+        reset()
+        let preview = ReadingTurn(id: ReadingTurn.previewID, prompt: "", directory: next.cwd ?? "", answer: next)
+        prepared = preview
+        display([preview], codex: isCodex, hasOlder: false)
+        followLatest()
+    }
+
+    override func present(_ history: ReadingHistory) {
+        guard let preview = prepared, let text = preview.answer?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { super.present(history); return }
+        guard let last = history.turns.last else { return }
+        let match = history.turns.last { $0.answer?.text?.hasSuffix(text) == true }
+        if match == nil && (pendingPrompt == nil || pendingPrompt == last.id) {
+            pendingPrompt = last.id
+            var turns = history.turns
+            if last.answer == nil {
+                turns[turns.count - 1].answer = preview.answer
+                turns[turns.count - 1].revision = preview.revision
+            } else {
+                turns.append(preview)
+            }
+            display(turns, codex: history.codex, hasOlder: history.hasOlder)
+            return
+        }
+        prepared = nil
+        pendingPrompt = nil
+        super.present(history)
+        if let match { reveal(match.id) }
     }
 }
 

@@ -39,7 +39,7 @@ final class ReadingPrompt: NSTextView {
     }
 }
 
-private final class ReadingScrollView: NSScrollView {
+final class ReadingScrollView: NSScrollView {
     var onScroll: (() -> Void)?
 
     override func scrollWheel(with event: NSEvent) {
@@ -48,30 +48,29 @@ private final class ReadingScrollView: NSScrollView {
     }
 }
 
-final class ReadingView: NSView {
-    let mini = TerminalMiniature(frame: .zero)
-    let prompt = ReadingPrompt(frame: .zero)
-    private let scroll = ReadingScrollView()
+class ConversationView: NSView {
+    let scroll = ReadingScrollView()
     private let document = FlippedView()
-    private let stack = NSStackView()
-    private let footer = NSTextField(labelWithString: "")
-    private let send = NSButton()
+    let stack = NSStackView()
     private let empty = NSTextField(labelWithString: "La conversation apparaîtra ici")
     private var displayed: [(id: UInt64, revision: UUID, view: NSStackView)] = []
     private var following = true
+    private var targetAnswer: UInt64?
     private var updating = false
     private var hasOlder = false
     var onOlder: (() -> Void)?
     var onPreview: ((URL) -> Void)?
-    var onSubmit: (() -> Void)?
     var cards: [ReplyMediaView] {
         displayed.flatMap { $0.view.arrangedSubviews.compactMap { $0 as? ReplyMediaView } }
     }
 
+    private(set) var feed: ReadingFeed?
+    private var firstRevision: UUID? { displayed.first?.revision }
+    private var lastRevision: UUID? { displayed.last?.revision }
+    var onDismiss: (() -> Void)?
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.105, alpha: 1).cgColor
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -83,6 +82,198 @@ final class ReadingView: NSView {
         document.translatesAutoresizingMaskIntoConstraints = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         empty.textColor = OpusTheme.cream(0.52)
+        for view in [scroll, empty] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        let clip = scroll.contentView
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            document.topAnchor.constraint(equalTo: clip.topAnchor),
+            document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            stack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 24),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
+            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+        ])
+        scroll.onScroll = { [weak self] in self?.scrolled() }
+        document.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(resized), name: NSView.frameDidChangeNotification, object: document)
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func followLatest() {
+        following = true
+        targetAnswer = nil
+        layoutSubtreeIfNeeded()
+        document.scroll(NSPoint(x: 0, y: bottom))
+    }
+
+    func reveal(_ id: UInt64) {
+        guard following else { return }
+        targetAnswer = id
+        resized()
+    }
+
+    func reset() {
+        stopMedia()
+        feed = nil
+        targetAnswer = nil
+        display([], codex: false, hasOlder: false)
+    }
+
+    func attach(_ source: ReadingFeed) {
+        guard feed !== source || lastRevision != source.history.turns.last?.revision
+                || firstRevision != source.history.turns.first?.revision else { return }
+        if let feed, feed !== source { reset() }
+        feed = source
+        present(source.history)
+    }
+
+    func present(_ history: ReadingHistory) {
+        display(history.turns, codex: history.codex, hasOlder: history.hasOlder)
+    }
+
+    func stopMedia() {
+        cards.forEach { $0.stop() }
+        onDismiss?()
+    }
+
+    private var bottom: CGFloat { max(0, document.frame.height - scroll.contentView.bounds.height) }
+
+    @objc private func resized() {
+        guard !updating, following else { return }
+        var y = bottom
+        if let targetAnswer, let row = displayed.first(where: { $0.id == targetAnswer })?.view {
+            let end = row.convert(row.bounds, to: document).maxY
+            y = max(0, end + 20 - scroll.contentView.bounds.height)
+        }
+        document.scroll(NSPoint(x: 0, y: y))
+    }
+
+    @objc private func scrolled() {
+        guard !updating else { return }
+        let y = scroll.contentView.bounds.minY
+        targetAnswer = nil
+        following = bottom - y < 24
+        if hasOlder && y < 48 {
+            hasOlder = false
+            onOlder?()
+        }
+    }
+
+    func display(_ turns: [ReadingTurn], codex: Bool, hasOlder: Bool) {
+        self.hasOlder = hasOlder
+        guard displayed.count != turns.count || zip(displayed, turns).contains(where: {
+            $0.id != $1.id || $0.revision != $1.revision
+        }) else { return }
+        if let targetAnswer, turns.last(where: { $0.answer != nil })?.id != targetAnswer {
+            self.targetAnswer = nil
+        }
+        updating = true
+        let y = scroll.contentView.bounds.minY
+        let anchor = displayed.first?.view
+        let originalTop = anchor?.convert(NSPoint.zero, to: document).y ?? 0
+        if displayed.isEmpty || turns.isEmpty { following = true }
+        let previous = Dictionary(uniqueKeysWithValues: displayed.map { ($0.id, $0) })
+        let kept = Set(turns.map(\.id))
+        for item in displayed where !kept.contains(item.id) { item.view.removeFromSuperview() }
+        empty.isHidden = !turns.isEmpty
+        displayed = turns.enumerated().map { index, turn in
+            if let item = previous[turn.id], item.revision == turn.revision { return item }
+            previous[turn.id]?.view.removeFromSuperview()
+            let row = turnView(turn, codex: codex)
+            stack.insertArrangedSubview(row, at: index)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            return (turn.id, turn.revision, row)
+        }
+        layoutSubtreeIfNeeded()
+        updating = false
+        var target = y
+        if let anchor, anchor.superview != nil, anchor !== displayed.first?.view, displayed.last?.id != ReadingTurn.previewID {
+            following = false
+            target += anchor.convert(NSPoint.zero, to: document).y - originalTop
+        }
+        if following { resized() }
+        else { document.scroll(NSPoint(x: 0, y: target)) }
+    }
+
+    private func turnView(_ turn: ReadingTurn, codex: Bool) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .vertical
+        row.alignment = .leading
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let bubble = NSView()
+        bubble.wantsLayer = true
+        bubble.layer?.cornerRadius = 12
+        bubble.layer?.backgroundColor = OpusTheme.cyan.withAlphaComponent(0.11).cgColor
+        let question = NSTextField(wrappingLabelWithString: turn.prompt.isEmpty ? "Pièce jointe" : turn.prompt)
+        question.isSelectable = true
+        question.font = .systemFont(ofSize: 14)
+        question.textColor = OpusTheme.cream
+        question.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let lane = NSView()
+        lane.addSubview(bubble)
+        bubble.addSubview(question)
+        row.addArrangedSubview(lane)
+        lane.isHidden = turn.id == ReadingTurn.previewID
+        let header = NSStackView()
+        header.spacing = 8
+        let avatar = NSImageView()
+        avatar.image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
+            if codex { CodexAvatar.draw(.init(activity: .idle), in: rect) }
+            else { ClaudeAvatar.draw(ClaudeAvatar.lookingAround(time: 0), color: OpusTheme.amber, in: rect) }
+            return true
+        }
+        let author = NSTextField(labelWithString: codex ? "Codex" : "Claude")
+        author.font = .systemFont(ofSize: 13, weight: .semibold)
+        author.textColor = OpusTheme.cream
+        let actions = NSTextField(labelWithString: turn.actions > 0 ? "\(turn.actions) action" + (turn.actions == 1 ? "" : "s") : "")
+        actions.font = .systemFont(ofSize: 11)
+        actions.textColor = OpusTheme.cream(0.5)
+        let copy = CopyButton(title: "Tout copier")
+        copy.isHidden = turn.answer == nil
+        // Copying the terminal's hard wraps or a preview's caption would lose the original prose and paths.
+        copy.onCopy = { turn.answer?.blocks ?? [] }
+        let space = NSView()
+        for view in [avatar, author, actions, space, copy] { header.addArrangedSubview(view) }
+        row.addArrangedSubview(header)
+        for view in [lane, bubble, question, header] { view.translatesAutoresizingMaskIntoConstraints = false }
+        NSLayoutConstraint.activate([
+            header.widthAnchor.constraint(equalTo: row.widthAnchor),
+            lane.widthAnchor.constraint(equalTo: row.widthAnchor),
+            bubble.topAnchor.constraint(equalTo: lane.topAnchor),
+            bubble.bottomAnchor.constraint(equalTo: lane.bottomAnchor),
+            bubble.trailingAnchor.constraint(equalTo: lane.trailingAnchor),
+            bubble.widthAnchor.constraint(lessThanOrEqualTo: lane.widthAnchor, multiplier: 0.9),
+            question.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14),
+            question.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14),
+            question.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 10),
+            question.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -10)
+        ])
+        turn.answer?.populate(row, inset: 0, preview: onPreview, stop: { [weak self] in self?.stopMedia() })
+        return row
+    }
+}
+
+final class ReadingView: ConversationView {
+    let mini = TerminalMiniature(frame: .zero)
+    let prompt = ReadingPrompt(frame: .zero)
+    private let footer = NSTextField(labelWithString: "")
+    private let send = NSButton()
+    var onSubmit: (() -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.105, alpha: 1).cgColor
         footer.font = .systemFont(ofSize: 12, weight: .medium)
         footer.textColor = OpusTheme.cyan
         footer.lineBreakMode = .byTruncatingTail
@@ -122,7 +313,7 @@ final class ReadingView: NSView {
         send.contentTintColor = OpusTheme.cyan
         send.target = self
         send.action = #selector(submit)
-        for view in [scroll, empty, field, footer] {
+        for view in [field, footer] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -130,23 +321,11 @@ final class ReadingView: NSView {
             view.translatesAutoresizingMaskIntoConstraints = false
             field.addSubview(view)
         }
-        let clip = scroll.contentView
         let ideal = field.widthAnchor.constraint(equalToConstant: 720)
         ideal.priority = .init(490)
         NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: topAnchor),
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -5),
-            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
-            document.topAnchor.constraint(equalTo: clip.topAnchor),
-            document.widthAnchor.constraint(equalTo: clip.widthAnchor),
-            stack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
             stack.widthAnchor.constraint(equalTo: field.widthAnchor),
-            stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 24),
-            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
-            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
-            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             footer.leadingAnchor.constraint(equalTo: field.leadingAnchor, constant: 4),
             footer.trailingAnchor.constraint(equalTo: field.trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: field.topAnchor, constant: -8),
@@ -162,10 +341,6 @@ final class ReadingView: NSView {
             send.trailingAnchor.constraint(equalTo: field.trailingAnchor, constant: -10),
             send.centerYAnchor.constraint(equalTo: field.centerYAnchor)
         ])
-        scroll.onScroll = { [weak self] in self?.scrolled() }
-        document.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(self, selector: #selector(resized), name: NSView.frameDidChangeNotification, object: document)
-        NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -203,112 +378,6 @@ final class ReadingView: NSView {
         }
     }
 
-    func stopMedia() { cards.forEach { $0.stop() } }
-
-    private var bottom: CGFloat { max(0, document.frame.height - scroll.contentView.bounds.height) }
-
-    @objc private func resized() {
-        guard !updating, following else { return }
-        document.scroll(NSPoint(x: 0, y: bottom))
-    }
-
-    @objc private func scrolled() {
-        guard !updating else { return }
-        let y = scroll.contentView.bounds.minY
-        following = bottom - y < 24
-        if hasOlder && y < 48 {
-            hasOlder = false
-            onOlder?()
-        }
-    }
-
-    func display(_ turns: [ReadingTurn], codex: Bool, hasOlder: Bool) {
-        self.hasOlder = hasOlder
-        guard displayed.count != turns.count || zip(displayed, turns).contains(where: {
-            $0.id != $1.id || $0.revision != $1.revision
-        }) else { return }
-        updating = true
-        let y = scroll.contentView.bounds.minY
-        let anchor = displayed.first?.view
-        let originalTop = anchor?.convert(NSPoint.zero, to: document).y ?? 0
-        if displayed.isEmpty || turns.isEmpty { following = true }
-        let previous = Dictionary(uniqueKeysWithValues: displayed.map { ($0.id, $0) })
-        let kept = Set(turns.map(\.id))
-        for item in displayed where !kept.contains(item.id) { item.view.removeFromSuperview() }
-        empty.isHidden = !turns.isEmpty
-        displayed = turns.enumerated().map { index, turn in
-            if let item = previous[turn.id], item.revision == turn.revision { return item }
-            previous[turn.id]?.view.removeFromSuperview()
-            let row = turnView(turn, codex: codex)
-            stack.insertArrangedSubview(row, at: index)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            return (turn.id, turn.revision, row)
-        }
-        layoutSubtreeIfNeeded()
-        updating = false
-        var target = y
-        if let anchor, anchor.superview != nil, anchor !== displayed.first?.view {
-            following = false
-            target += anchor.convert(NSPoint.zero, to: document).y - originalTop
-        }
-        document.scroll(NSPoint(x: 0, y: following ? bottom : target))
-    }
-
-    private func turnView(_ turn: ReadingTurn, codex: Bool) -> NSStackView {
-        let row = NSStackView()
-        row.orientation = .vertical
-        row.alignment = .leading
-        row.spacing = 10
-        row.translatesAutoresizingMaskIntoConstraints = false
-        let bubble = NSView()
-        bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = 12
-        bubble.layer?.backgroundColor = OpusTheme.cyan.withAlphaComponent(0.11).cgColor
-        let question = NSTextField(wrappingLabelWithString: turn.prompt.isEmpty ? "Pièce jointe" : turn.prompt)
-        question.isSelectable = true
-        question.font = .systemFont(ofSize: 14)
-        question.textColor = OpusTheme.cream
-        question.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let lane = NSView()
-        lane.addSubview(bubble)
-        bubble.addSubview(question)
-        row.addArrangedSubview(lane)
-        let header = NSStackView()
-        header.spacing = 8
-        let avatar = NSImageView()
-        avatar.image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { rect in
-            if codex { CodexAvatar.draw(.init(activity: .idle), in: rect) }
-            else { ClaudeAvatar.draw(ClaudeAvatar.lookingAround(time: 0), color: OpusTheme.amber, in: rect) }
-            return true
-        }
-        let author = NSTextField(labelWithString: codex ? "Codex" : "Claude")
-        author.font = .systemFont(ofSize: 13, weight: .semibold)
-        author.textColor = OpusTheme.cream
-        let actions = NSTextField(labelWithString: turn.actions > 0 ? "\(turn.actions) action" + (turn.actions == 1 ? "" : "s") : "")
-        actions.font = .systemFont(ofSize: 11)
-        actions.textColor = OpusTheme.cream(0.5)
-        let copy = CopyButton(title: "Tout copier")
-        copy.isHidden = turn.answer == nil
-        copy.onCopy = { turn.answer?.blocks ?? [] }
-        let space = NSView()
-        for view in [avatar, author, actions, space, copy] { header.addArrangedSubview(view) }
-        row.addArrangedSubview(header)
-        for view in [lane, bubble, question, header] { view.translatesAutoresizingMaskIntoConstraints = false }
-        NSLayoutConstraint.activate([
-            header.widthAnchor.constraint(equalTo: row.widthAnchor),
-            lane.widthAnchor.constraint(equalTo: row.widthAnchor),
-            bubble.topAnchor.constraint(equalTo: lane.topAnchor),
-            bubble.bottomAnchor.constraint(equalTo: lane.bottomAnchor),
-            bubble.trailingAnchor.constraint(equalTo: lane.trailingAnchor),
-            bubble.widthAnchor.constraint(lessThanOrEqualTo: lane.widthAnchor, multiplier: 0.9),
-            question.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14),
-            question.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14),
-            question.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 10),
-            question.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -10)
-        ])
-        turn.answer?.populate(row, inset: 0, preview: onPreview, stop: { [weak self] in self?.stopMedia() })
-        return row
-    }
 }
 
 final class TerminalMiniature: NSView {

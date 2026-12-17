@@ -18,7 +18,7 @@ final class ChromeButtonBar: NSView {
         didSet {
             readButton.isActive = reading
             copyButton.setIcon(reading ? "terminal" : "doc.on.clipboard", label: reading ? "Terminal" : "Copier")
-            copyButton.toolTip = reading ? "Terminal miniature (Cmd+Shift+C)" : "Copier la dernière réponse, bloc par bloc (Cmd+Shift+C)"
+            copyButton.toolTip = reading ? "Terminal miniature (Cmd+Shift+C)" : "Conversation et copie des réponses (Cmd+Shift+C)"
         }
     }
     var onCopy: (() -> Void)?
@@ -30,7 +30,7 @@ final class ChromeButtonBar: NSView {
     private let readButton = ChromeIconButton(symbol: "book", label: "Lecture",
                                               toolTip: "Mode lecture (Cmd+Shift+R)")
     private let copyButton = ChromeIconButton(symbol: "doc.on.clipboard", label: "Copier",
-                                              toolTip: "Copier la dernière réponse, bloc par bloc (Cmd+Shift+C)")
+                                              toolTip: "Conversation et copie des réponses (Cmd+Shift+C)")
     private let artifactsButton = ChromeIconButton(symbol: "sidebar.trailing", label: "Artifacts",
                                                    toolTip: "Fichiers et images de la session (Cmd+Shift+A)")
     private let keychainButton = ChromeIconButton(symbol: "key", label: "Trousseau",

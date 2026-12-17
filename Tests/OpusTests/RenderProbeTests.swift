@@ -600,3 +600,39 @@ extension RenderProbeTests {
         try RenderProbe.snapshot(window, to: "\(out)/reading-\(name.lowercased()).png")
     }
 }
+
+extension RenderProbeTests {
+    @MainActor
+    func testRenderConversationDrawer() async throws {
+        let out = try folderOrSkip()
+        let folder = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        _ = try ReplyFixtures.landscape(night: false, at: folder.appendingPathComponent("Aube.png"))
+        _ = try ReplyFixtures.landscape(night: true, at: folder.appendingPathComponent("Crépuscule.png"))
+        let prompts = ["Propose une palette.", "Dessine les montagnes au lever du soleil.",
+                       "Et le même paysage à la tombée de la nuit ?"]
+        let answers = [
+            "Un dégradé de tons chauds, du corail au violet.",
+            "**À l’aube**, la lumière découpe les crêtes en quatre plans.\n\n![Aube](Aube.png)",
+            "J’ai gardé le relief et remplacé le soleil par la lune.\n\n![Nuit](Crépuscule.png)"
+        ]
+        let turns = prompts.enumerated().map { index, prompt in
+            var turn = ReadingTurn(id: UInt64(index), prompt: prompt, directory: folder.path, actions: index + 1)
+            turn.publish(answers[index])
+            return turn
+        }
+        let drawer = ReplyDrawerView(frame: .zero)
+        let window = RenderProbe.present(drawer, size: NSSize(width: 380, height: 720))
+        defer { window.close() }
+        drawer.display(turns, codex: true, hasOlder: false)
+        for card in drawer.cards { await card.loading?.value }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let document = try XCTUnwrap(drawer.scroll.documentView)
+        let visible = drawer.scroll.contentView.bounds
+        let rows = drawer.stack.arrangedSubviews.map { $0.convert($0.bounds, to: document) }
+        XCTAssertEqual(rows.filter { visible.intersects($0) }.count, 2)
+        XCTAssertEqual(visible.maxY, document.frame.height, accuracy: 1)
+        try RenderProbe.snapshot(window, to: "\(out)/conversation-drawer.png")
+    }
+}

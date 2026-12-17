@@ -3,6 +3,8 @@ import OpusSecretsKit
 import SwiftTerm
 
 struct ReadingTurn {
+    static let previewID = UInt64.max
+
     let id: UInt64
     var prompt: String
     var directory: String
@@ -269,9 +271,9 @@ enum ReadingMode {
 
 @MainActor
 final class ReadingFeed {
-    private var history: ReadingHistory
+    private(set) var history: ReadingHistory
     private var busy = false
-    private var olderRequested = false
+    private var pending: (working: Bool, older: Bool)?
     let candidates: [URL]
     private var resolved: URL?
     var activity: String? { history.activity }
@@ -282,19 +284,19 @@ final class ReadingFeed {
     }
 
     func update(working: Bool, older: Bool, apply: @escaping (ReadingHistory) -> Void) {
-        olderRequested = olderRequested || older
-        guard !busy else { return }
+        guard !busy else {
+            pending = (working, older || pending?.older == true)
+            return
+        }
         busy = true
         let previous = history
-        let prepend = olderRequested
-        olderRequested = false
         DispatchQueue.global(qos: .utility).async { [weak self, candidates, resolved] in
             let file = resolved ?? candidates.first { FileManager.default.fileExists(atPath: $0.path) }
             var next = previous
             let result: ReadingHistory?
             do {
                 guard let file else { throw CocoaError(.fileNoSuchFile) }
-                try next.read(file, older: prepend, working: working)
+                try next.read(file, older: older, working: working)
                 result = next
             } catch {
                 result = nil
@@ -305,11 +307,14 @@ final class ReadingFeed {
                 self.resolved = result == nil ? nil : file
                 if let result {
                     self.history = result
-                    if prepend || result.offset != previous.offset || result.turns.last?.revision != previous.turns.last?.revision {
+                    if older || result.offset != previous.offset || result.turns.last?.revision != previous.turns.last?.revision {
                         apply(result)
                     }
                 }
-                if self.olderRequested { self.update(working: working, older: true, apply: apply) }
+                if let pending = self.pending {
+                    self.pending = nil
+                    self.update(working: pending.working, older: pending.older, apply: apply)
+                }
             }
         }
     }
