@@ -29,6 +29,7 @@ final class MenuBarAvatar {
     private var finished: (day: Int, count: Int) = (0, 0)
     private var heartsThisTime = false
     private var appearanceWatch: NSKeyValueObservation?
+    private var lightBar: Bool?
 
     static func hearts(afterFinishing count: Int) -> Bool {
         count > 0 && count % 10 == 0
@@ -96,8 +97,15 @@ final class MenuBarAvatar {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         self.item = item
         // A light or dark menu bar changes the soft edge: redraw on the switch.
-        appearanceWatch = item.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.render() }
+        // Setting the image fires this observation too, so redraw only on a
+        // real switch: redrawing on every notification looped forever and
+        // kept the main thread busy.
+        appearanceWatch = item.button?.observe(\.effectiveAppearance) { [weak self] button, _ in
+            let light = Self.isLight(button.effectiveAppearance)
+            DispatchQueue.main.async {
+                guard let self, self.lightBar != light else { return }
+                self.render()
+            }
         }
         // Hello: one spin at launch.
         if !reduceMotion { celebrationStart = now }
@@ -277,8 +285,13 @@ final class MenuBarAvatar {
         self.timer = timer
     }
 
+    static func isLight(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+    }
+
     private func render() {
         guard let button = item?.button else { return }
+        lightBar = Self.isLight(button.effectiveAppearance)
         if let start = celebrationStart, ClaudeAvatar.celebrating(elapsed: now - start) == nil {
             celebrationStart = nil
             heartsThisTime = false
@@ -294,8 +307,7 @@ final class MenuBarAvatar {
             if !reduceMotion {
                 shown = ClaudeAvatar.lateNight(shown, hour: Calendar.current.component(.hour, from: Date()), time: now)
             }
-            let lightBar = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
-            button.image = ClaudeAvatar.image(shown, color: color, size: Self.size, shadow: lightBar)
+            button.image = ClaudeAvatar.image(shown, color: color, size: Self.size, shadow: Self.isLight(button.effectiveAppearance))
         } else {
             let pose = ClaudeAvatar.tired(celebration ?? ClaudeAvatar.Pose(), weekPercent: weekPercent)
             let image = ClaudeAvatar.image(pose, color: .black, size: Self.size, knockout: true)
