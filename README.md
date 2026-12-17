@@ -1,6 +1,6 @@
 # Opus
 
-Native macOS quick-terminal multiplexer built for **Claude Code** — but happy to host any command you throw at it.
+Native macOS quick-terminal multiplexer for **Claude Code** and **OpenAI Codex**, with support for custom commands.
 
 Opus opens as a slide-down panel from the top of the active screen (or as a full main window, your choice), backed by a custom Unix-socket multiplexer that mirrors a shared session between the panel and a Terminal.app window. Multi-tab, nested splits, event-driven resize, optional custom appearance. No tmux, no dtach, no Hammerspoon — ~3MB bundle, 100% native Swift + SwiftTerm.
 
@@ -16,16 +16,19 @@ Opus opens as a slide-down panel from the top of the active screen (or as a full
 - **Slide-down panel** (`Cmd+Ctrl+T`) — non-activating NSPanel, native blur, follows the active macOS Space, persists its size per display.
 - **Main window** (`Cmd+Ctrl+M`) — standard NSWindow, fullscreen-capable, frame auto-saved across launches.
 - **Multi-tab** — `Cmd+T` new private tab (own session), `Cmd+W` close current pane/tab, `Cmd+1..9` switch tab.
+- **Codex tabs**. Press `Cmd+Shift+T` or right-click `+` and choose **New Codex Tab**. The mint `>_` marks the interactive Codex TUI. A split opens another Codex session. `Cmd+Ctrl+R` starts fresh and `Cmd+W` closes the pane. To reopen a conversation, use `Cmd+K` from Codex or **Resume Codex…** on the `+` menu. With a thread UUID or bridge id on the clipboard, choose **Resume Codex from Copied ID**.
 - **Code mode tabs** — `Option+Cmd+T` (or Option-click, or a right click on the "+") opens a tab in Claude Code's code mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` on that claude alone), marked `</>` before its title; a split keeps its tab's mode, and so does a restart. A code mode conversation can only go on in code mode, so resuming or continuing one reopens it that way: Opus remembers the conversations it started in code mode and recognises the others by their REPL tool calls. Such a tab has no Claude in Chrome and no computer use.
 - **Bridge (`opus-attach ask`)** — another Claude session, or any script, hands Opus a task. `opus-attach ask "task"` opens a code mode tab in the background with the task as claude's first prompt (nothing is typed, the tab in front keeps the keyboard), waits for the turn to end and prints the final answer on stdout. The task is read on stdin when absent; `--normal` opens a plain tab instead, so a code mode session can hand over a task that needs Claude in Chrome. Exit codes: `0` the answer, `1` an error, `2` the session waits for a person in its tab (a permission, a question), `3` still at work after `--wait` seconds (default 540, under a 10-minute tool timeout), stdout then holding the session id. `opus-attach reply <session> [--wait <s>]` reads the answer later, and `opus-attach ask --to <session> "…"` goes on in the same tab when it is idle and nobody is typing in it. The tab stays open, so the work can be watched and taken over; if it is closed or its claude stops, the caller hears so at once. Its own socket, `/tmp/opus-bridge.sock` (owner only); tab 0 is never written into.
+- **Delegate to Codex**. `opus-attach ask --gpt "task"` runs a turn in a background Codex tab, keeps the keyboard in front and prints the final answer. See [the Codex bridge](#codex-bridge) for permissions and follow-ups.
 - **Splits** — `Cmd+D` side-by-side, `Cmd+Shift+D` top/bottom. Nested via `NSSplitView` (iTerm2 conventions).
 - **Per-conversation dangerous mode**: « Passer les permissions (bypass) » in the toolbar's ⋯ menu relaunches the shared Claude session with `--dangerously-skip-permissions` into the same conversation; Claude Code's own footer says when it is on.
-- **Restart Claude Session** (`Cmd+Ctrl+R`) — kill + respawn the session in the focused pane, without quitting Opus (private tabs restart in place; the shared pane restarts the shared session, and all its surfaces stay attached). Asks for confirmation by default ("Don't ask again" checkbox in the alert, re-enable in Settings → General).
+- **Restart Session** (`Cmd+Ctrl+R`) starts a fresh session in the focused pane (private tabs restart in place; the shared pane restarts the shared session, and all its surfaces stay attached). Asks for confirmation by default ("Don't ask again" checkbox in the alert, re-enable in Settings → General).
 - **Switch Project** — App/Dock menu of your 8 most recent working directories; picking one restarts the session in that project.
-- **Settings** (`Cmd+,`) — three tabs:
+- **Settings** (`Cmd+,`) has four tabs.
   - **General** — initial command (Claude / shell / custom), skip-permissions default, resume-last-conversation (`--continue`), working directory, launch at login.
   - **Appearance** — default blur / transparent / custom tint color / background image, terminal font family + size (live).
   - **Display** — choose between the four display modes above.
+  - **Codex** controls approvals and sandbox access for delegated tabs.
 - **First-launch onboarding** — bundles macOS permission prompts upfront so they don't surprise you mid-session.
 - **Session-ended overlay** — when Claude exits and there are no other live panes, you get a centered "Start new session" / "Close Opus" prompt instead of a frozen dead terminal.
 - **Event-driven resize** — `opus-attach` reports SIGWINCH via a self-pipe; the broadcaster ioctls the master PTY and SIGWINCHes the child on focus change. No polling.
@@ -102,6 +105,40 @@ work regardless of which display mode Opus is set to.
 
 Quote your text, especially with apostrophes: `opus-attach send "don't forget"`.
 
+### Codex bridge
+
+Use the native `codex` CLI on the login shell's PATH. Sign in and review workspace trust in Codex before delegating. A manual tab starts in the directory selected in Settings → General. The shared session and Terminal.app mirror keep their usual command. Manual Codex tabs use Codex's own configuration. Claude's hooks, avatars in the strip, usage and context figures, permission menu and transcript drawers stay with Claude tabs.
+
+A new `ask --gpt` tab starts in the caller's current directory. Use `--cd <dir>` to choose another existing directory. Relative paths resolve from the caller. This directory sets the Codex workspace and the scope of workspace edits.
+
+```sh
+opus-attach ask --gpt --cd . "Review the changes."
+opus-attach ask --gpt --cd . --write "Fix the failing unit test."
+```
+
+`--write` selects `workspace-write` for that launch only. A follow-up through `--to` uses the same process, directory and permissions. Both flags require a new Codex tab. Restarting keeps the workspace and reapplies the defaults from Settings.
+
+From a Claude session or a shell, run these commands individually. The second command intentionally returns status 3, so avoid `set -e` for that line.
+
+```sh
+opus-attach ask --gpt "Reply with only READY."
+id=$(opus-attach ask --gpt --wait 0 "Remember 37. Reply with only OK.")
+opus-attach reply "$id" --wait 120
+opus-attach ask --to "$id" "What number did I give you? Reply with digits only."
+```
+
+The expected answers are `READY`, `OK` and `37`. Omit the task to read stdin. The bridge sends progress and the Opus id (`codex-…`) to stderr. Exit 0 prints the answer, 1 indicates an error, 2 asks you to check the tab, and 3 means the wait expired (default 540 seconds). Codes 2 and 3 print the id on stdout. Poll with `opus-attach reply "$id" --wait 0`. Use `--to` only while the delegated tab is idle and unfocused. A restart ends that handle and starts fresh without replaying the task. The latest 100 rollout locations are remembered for reading replies and resuming by copied id after close.
+
+Settings → Codex defaults to `--ask-for-approval never --sandbox read-only`. This lets unattended tasks inspect files without pausing for permission or editing the workspace. Choose `workspace-write` in Settings only if you want edits enabled by default. Choose `on-request` or `untrusted` if you can answer prompts in the tab. Changes apply to new delegated processes. Codex may show a prompt without recording it in the rollout, in which case the caller can time out with code 3. Check the tab and use `reply` after answering. Opus leaves Codex's `notify` program untouched.
+
+### Live Codex bridge test
+
+With a signed-in Codex CLI, run the opt-in test below. `OPUS_CODEX_E2E_DIR` names a folder Codex already trusts: in an untrusted one the TUI stops on its trust prompt before any turn. It uses two real model turns in a private SwiftTerm PTY with read-only access. It checks startup, rollout discovery, the initial answer and a follow-up. The test needs no running Opus app or bridge socket.
+
+```sh
+OPUS_CODEX_E2E=1 OPUS_CODEX_E2E_DIR=/path/to/trusted/folder swift test --filter CodexIntegrationTests.testLiveCodexBridge
+```
+
 ## Architecture
 
 ```
@@ -114,9 +151,10 @@ Opus.app
 ├── MainTerminalWindow (NSWindow) → embeds TerminalContainerView
 ├── TerminalContainerView (shared NSView — tabs + panes + splits + tab bar)
 │     ├── tab 0 → ClaudeBackend subscriber (shared with every other live surface)
-│     ├── private panes (Cmd+T tabs, splits) → FilteredClaudeTab, own PTY
+│     ├── private panes → PrivateTerminalTab, own PTY
 │     └── splits via NSSplitView (nested, axis-mixed)
-├── SettingsWindowController (General / Appearance / Display tabs)
+├── SettingsWindowController (General / Appearance / Display / Codex tabs)
+├── BridgeServer → Claude hooks or CodexBridge + CodexRollout
 ├── OnboardingWindowController (first-launch TCC prompts)
 ├── SocketServer (/tmp/opus.sock, always running regardless of displayMode)
 │     └── opus-attach clients — Terminal.app windows
@@ -135,6 +173,7 @@ For deeper internals (PTY ownership model, NSPanel macOS 14+ quirks, NSSplitView
 - macOS 13+
 - Swift 5.9+ (Xcode 15+)
 - `claude` CLI in `$PATH` (only if you keep the default Claude preset; pick "Interactive shell" or a custom command in Settings if you want Opus as a general drop-down terminal)
+- Native `codex` CLI on PATH for Codex tabs (rollout format based on 0.178.0)
 - A Nerd Font (`MesloLGS NF` recommended) for proper rendering, falls back to SF Mono / Menlo
 
 ## Status

@@ -67,7 +67,7 @@ final class ClaudeStateStore {
     // Task 6: Opus now knows almost every spawn's session id up front — it
     // either mints the UUID itself (`--session-id`) or was told the exact id
     // to resume — and binds a pane directly via `bindSession` the moment
-    // that's true (`FilteredClaudeTab` right after `pane.start()`;
+    // that's true (`PrivateTerminalTab` right after `pane.start()`;
     // `TerminalContainerView.sharedBackendDidSpawn` for the shared pane, fed
     // by `ClaudeBackend.currentSessionId` via the `.claudeBackendDidSpawn`
     // notification's `sessionId` userInfo). The SPAWN-ORDER heuristic
@@ -109,7 +109,7 @@ final class ClaudeStateStore {
     // Direct binding removes every spawn from this race EXCEPT
     // `.continueMostRecent` ones, and only `ClaudeBackend.shared` — a single
     // process-wide singleton — ever spawns with that mode (private tabs
-    // never do, see `FilteredClaudeTab.start`), so there is at most ONE
+    // never do, see `PrivateTerminalTab.start`), so there is at most ONE
     // genuinely-unresolved FIFO entry in flight at a time in normal usage —
     // nothing left for it to race against. Still documented rather than
     // deleted: the fallback code path itself is unchanged and would
@@ -226,12 +226,12 @@ final class ClaudeStateStore {
 
     /// Direct, immediate pane↔session binding (Lot 3, Task 6) — used whenever
     /// the caller KNOWS the id up front instead of waiting for a SessionStart
-    /// hook to report it: `FilteredClaudeTab`'s minted id (private tabs,
+    /// hook to report it: `PrivateTerminalTab`'s minted id (private tabs,
     /// right after `pane.start()`) and the shared backend's known-id spawns
     /// (via `.claudeBackendDidSpawn`'s `sessionId` userInfo — see
     /// `TerminalContainerView.sharedBackendDidSpawn`). A plain dictionary
     /// write, so re-binding an already-bound token to a DIFFERENT id (e.g.
-    /// `FilteredClaudeTab.restartFresh()` minting a new id for the same pane)
+    /// `PrivateTerminalTab.restartFresh()` minting a new id for the same pane)
     /// simply overwrites — there is no stale-value guard here, unlike
     /// `bindOldestPendingSpawn` below, because the caller is asserting a
     /// fact it already knows for certain, not racing a heuristic.

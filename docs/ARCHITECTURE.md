@@ -13,7 +13,7 @@ Opus.app
 │     ├── EventSocketServer          — Unix domain socket at /tmp/opus-events.sock, the read side of the Claude Code hook bus (Task 1); feeds ClaudeStateStore
 │     ├── QuickTerminalPanel?        — slide-down NSPanel host (panel/both modes)
 │     ├── MainTerminalWindow?        — standalone NSWindow host (main/both modes)
-│     ├── SettingsWindowController   — NSTabView with General / Appearance / Display
+│     ├── SettingsWindowController   → NSTabView with General / Appearance / Display / Codex
 │     ├── OnboardingWindowController — first-launch TCC prompts
 │     └── launchTerminalSession()    — AppleScript spawns Terminal.app + opus-attach (only when displayMode includes the native surface)
 │
@@ -67,7 +67,7 @@ Opus.app
 │     ├── OpusSplitView for nested Cmd+D / Cmd+Shift+D splits
 │     ├── TabPane abstraction
 │     │     ├── shared  → ClaudeBackend subscriber, no own process (mirrors Terminal.app)
-│     │     └── private → own FilteredClaudeTab wrapping LocalProcess
+│     │     └── private → own PrivateTerminalTab wrapping LocalProcess
 │     ├── TerminalViewDelegate impl (send/sizeChanged/setTerminalTitle/clipboardCopy/…)
 │     ├── FindBarView — Cmd+F find bar over SwiftTerm's built-in scrollback search (Enter = previous match/up, Shift+Enter = next match/down, Esc = close); Cmd+G/Cmd+Shift+G repeat the same two directions, also backs Cmd+Up/Down prompt jump (searches "❯ ")
 │     ├── broadcastArmed — Cmd+Shift+I fans keystrokes out to every pane of the active tab, lit border while armed
@@ -149,7 +149,7 @@ Right-clicking the shield opens a menu of `OpusPermissionMode` presets (`--permi
 
 ## PTY ownership
 
-`SwiftTerm.LocalProcess` is the canonical PTY owner. Opus extends it with a `Mirror`-based reflection trick to access the master FD (`.childfd`), enabling out-of-band resize via `ioctl(TIOCSWINSZ)` + `kill(pid, SIGWINCH)`. This is fragile across SwiftTerm versions — if a release breaks `.childfd`, look for the equivalent property and update both `ClaudeBackend.setPrimarySize` and `FilteredClaudeTab.sizeChanged`.
+`SwiftTerm.LocalProcess` is the canonical PTY owner. Opus extends it with a `Mirror`-based reflection trick to access the master FD (`.childfd`), enabling out-of-band resize via `ioctl(TIOCSWINSZ)` + `kill(pid, SIGWINCH)`. This is fragile across SwiftTerm versions, if a release breaks `.childfd`, look for the equivalent property and update both `ClaudeBackend.setPrimarySize` and `PrivateTerminalTab.sizeChanged`.
 
 ## Socket protocol
 
@@ -162,13 +162,29 @@ Unix domain socket at `/tmp/opus.sock`. Client (`opus-attach`) flow:
 
 Server scans the leading bytes of every chunk for the magic prefix; matched chunks drive a `setPrimarySize` instead of being forwarded to the child PTY.
 
+## Codex tabs and the delegation bridge
+
+Both hosts route Cmd+Shift+T and the tab strip's `+` menu through `TerminalContainerView.spawnNewTab`. A `PrivateTerminalTab` with a `CodexLaunch` uses its own SwiftTerm PTY and the normal login shell environment. A manual tab runs `exec codex` in the configured working directory, independently of the shared preset. Cmd+K in a Codex tab opens `codex resume --all` in a new tab. Resume from a copied id resolves a UUID and runs `codex resume <uuid>`. A restart discards the resume target and first prompt. A split starts a manual Codex session.
+
+Codex panes never enter ClaudeStateStore's pid, pending-spawn or session maps. They pass TUI cursor controls through, ignore Claude bell handling and show a static mint prompt in the avatar slot. Switching to Codex clears the Claude status figures and closes the transcript drawers. Claude's shared backend, event socket and Terminal.app mirror remain independent.
+
+`OpusBridgeKit` exchanges newline-delimited JSON over the owner-only `/tmp/opus-bridge.sock`. The client sends `askGPT` for `ask --gpt`, so an older server rejects the request. `BridgeCoordinator` opens the tab with `activate: false` and passes one shell-quoted argument after `--`. `opus.codexApproval` defaults to `never` and `opus.codexSandbox` to `read-only`. Settings also offers `on-request`, `untrusted` and `workspace-write`. These choices apply only to delegated launches. The bridge returns `accepted` with an Opus handle before Codex assigns the thread UUID. `reply` and `ask --to` route by this handle.
+
+`opus-attach` resolves the caller's current directory or `--cd` override to an absolute path. Both ends check that it is a directory. The server uses this same path for the shell's `cd` and rollout identification. `--write` selects `workspace-write` for the new process without changing preferences. Follow-ups share that process and its sandbox. Restarting keeps the workspace and drops the override.
+
+`CodexRolloutLocator` records the time just before spawn. The TUI closes the rollout between appends, so the locator looks under `$CODEX_HOME/sessions` (normally `~/.codex/sessions`) in the local launch day and, across midnight, the current day. It filters by local filename time, then checks the absolute `session_meta.timestamp`, thread UUID, `codex-tui` originator and canonical working directory. The TUI can report `source: "vscode"`. Several user messages may carry instructions before the task. Only a complete user message equal to the task in the first turn matches. Incomplete files are retried. A lock protects claims across concurrent tabs, and each tab pins its match. Identical simultaneous tasks in the same workspace have no unique prompt discriminator, so their assignment can depend on discovery order. Opus leaves Codex's `notify` program untouched.
+
+After 15 seconds without a recorded turn start the bridge asks the caller to inspect the tab. `opus.codexRollouts` stores the last 100 handle-to-file mappings for closed tabs.
+
+`CodexBridge` checks for new data every 400 ms while waiting, then catches up on demand. A utility queue reads from the saved offset and retains partial lines. `CodexRollout` tracks `event_msg.task_started` through the matching `task_complete`. It returns `last_agent_message`, falling back to the turn's final assistant text. Commentary and tool output cannot end a wait. An abort or closed pane fails the wait. Recorded approval and user-input requests return `needsInput`. Prompts visible only in the TUI can instead reach the client's timeout. A follow-up checks the file identity, idle state, process identity and keyboard focus, pastes to that pane alone, then sends Return. The next completion needs a fresh start event. Client timeouts leave the tab open.
+
 ## Events socket (Claude Code hook bus)
 
 Separate Unix domain socket at `/tmp/opus-events.sock`, one-directional and connection-per-line (not a persistent duplex pipe like the data socket above). `HookSettingsWriter` injects six pure-observer hooks into every spawned `claude` via `--settings opus-hooks.json`; each fires `opus-attach event <Name>`, which forwards claude's own hook stdin JSON (newline-compacted to one line) to the socket and exits. `EventSocketServer` reads each connection to EOF, splits on `0x0A`, and hands each line to `OpusClaudeEvent.parse` — a line that doesn't decode into a known event/shape is dropped silently, never crashes Opus. Parsed events post `.opusClaudeEvent` on the main queue, which `ClaudeStateStore` consumes to drive tab-bar dots and `ClaudeAttention`'s notification precision.
 
 ## Cursor visibility filter
 
-Claude Code's TUI emits `\e[?25l` to hide the cursor while it owns the screen. Inside the SwiftTerm panel that makes the input caret disappear, which is unacceptable in an input field. We strip both `\e[?25l` and `\e[?25h` from every incoming byte stream (`QuickTerminalPanel.stripCursorVisibilityToggles`). The Terminal.app side gets the raw stream — its native terminal handles cursor visibility correctly.
+Claude Code's TUI emits `\e[?25l` to hide the cursor while it owns the screen. Inside the SwiftTerm panel that makes the input caret disappear, which is unacceptable in an input field. For Claude panes we strip both `\e[?25l` and `\e[?25h` from the incoming byte stream (`QuickTerminalPanel.stripCursorVisibilityToggles`). The Terminal.app side gets the raw stream, its native terminal handles cursor visibility correctly.
 
 ## Appearance pipeline
 
@@ -246,7 +262,7 @@ Global hotkeys are registered via Carbon `RegisterEventHotKey`:
 |---|---|---|
 | Cmd+Ctrl+T | 1 | Toggle quick-terminal panel (when displayMode includes panel) |
 | Cmd+Ctrl+M | 2 | Toggle main window (only registered when displayMode includes main) |
-| Cmd+Ctrl+R | 3 | Restart Claude session (kill + respawn, all surfaces stay attached) |
+| Cmd+Ctrl+R | 3 | Restart the focused session in place |
 | Cmd+Ctrl+S | 4 | (v1.6) Send the clipboard (or Finder file paths) to the active Claude session — `AppDelegate.sendClipboardToClaude()`. Registered unconditionally, like T/R, not gated behind `displayMode.includesMain` the way id 2 is: falls back to the panel even when hidden, so it stays meaningful regardless of display mode. |
 
 The dispatcher in `hotkeyCallback` reads the `EventHotKeyID.id` and routes accordingly.

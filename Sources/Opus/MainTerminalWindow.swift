@@ -100,7 +100,12 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
                 if container.handleArtifactsHorizontalArrow(ev.keyCode == 124 ? 1 : -1) { return nil }
             }
         }
-        // Cmd+Option+T — a new tab in code mode; see QuickTerminalPanel.handleKeyEvent.
+        // T is key code 17 on AZERTY and QWERTY. Match the physical key
+        // because Option can turn the character into a symbol or a dead key.
+        if mods == [.command, .shift], ev.keyCode == 17 {
+            container.spawnNewTab(codex: .interactive)
+            return nil
+        }
         if mods == [.command, .option], ev.keyCode == 17 {
             container.spawnNewTab(codeMode: true)
             return nil
@@ -120,7 +125,7 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
                 case ",": SettingsWindowController.shared.show(); return nil
                 case "f": container.toggleFindBar(); return nil
                 case "g": container.searchUpInActivePane(); return nil   // Fix 5b (v1.4.1): Cmd+G repeats UP
-                case "k": SessionSwitcherPanel.shared.toggle(); return nil
+                case "k": container.resumeConversation(); return nil
                 default: break
                 }
             }
@@ -163,7 +168,7 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
         // Cmd+Shift+P — toggle the prompt-history palette (see
         // QuickTerminalPanel.handleKeyEvent for the full rationale).
         if mods == [.command, .shift], ev.charactersIgnoringModifiers?.lowercased() == "p" {
-            PromptPalettePanel.shared.toggle(); return nil
+            container.toggleClaudeHistory(); return nil
         }
         // Cmd+Shift+C — toggle the reply drawer: Claude's latest answer
         // with a copy button per block. "C" for Copier.

@@ -31,6 +31,10 @@ final class ChromeTabStrip: NSView {
             invalidateIntrinsicContentSize()
         }
     }
+    /// Codex uses the avatar slot for a static terminal prompt.
+    var codexTabs: [Bool] = [] {
+        didSet { if oldValue != codexTabs { needsDisplay = true } }
+    }
     static let codeModeMarker = "</>"
     static let codeModeNote = "Code Mode : sans Claude in Chrome ni computer use"
 
@@ -110,6 +114,8 @@ final class ChromeTabStrip: NSView {
     }
     var onSwitch: ((Int) -> Void)?
     var onNewTab: (() -> Void)?
+    var onNewCodexTab: (() -> Void)?
+    var onResumeCodex: ((UUID?) -> Void)?
     var onNewCodeModeTab: (() -> Void)?
 
     private var hoveredIndex: Int? { didSet { if hoveredIndex != oldValue { needsDisplay = true } } }
@@ -323,7 +329,13 @@ final class ChromeTabStrip: NSView {
                 NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
             }
             var textX = rect.minX + 8
-            if index < states.count, states[index] == .idle {
+            if codexTabs[safe: index] == true {
+                let mark = NSAttributedString(string: ">_", attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+                    .foregroundColor: NSColor.systemMint
+                ])
+                mark.draw(at: NSPoint(x: textX, y: rect.midY - mark.size().height / 2))
+            } else if index < states.count, states[index] == .idle {
                 // Resting: a pale, still, sleeping Claude keeps the titles in line;
                 // a boop wakes it up for a spin.
                 let size = ClaudeAvatar.tabSize
@@ -420,7 +432,7 @@ final class ChromeTabStrip: NSView {
         guard let index = hit(point) else { return }
         // Boop: a click on a tab's avatar plays the next boop; five within
         // three seconds and it gets dizzy.
-        if index >= 0, let tab = layoutRects().tabs[safe: index],
+        if index >= 0, codexTabs[safe: index] != true, let tab = layoutRects().tabs[safe: index],
            point.x >= tab.minX + 6, point.x < tab.minX + 8 + ClaudeAvatar.tabSize + 2, !reduceMotion {
             boopTimes = boopTimes.filter { now - $0 < 3 } + [now]
             let kind: ClaudeAvatar.Moment
@@ -442,7 +454,7 @@ final class ChromeTabStrip: NSView {
         }
     }
 
-    /// A right click on the "+" offers both kinds of tab.
+    /// A right click on the "+" offers every kind of tab.
     override func rightMouseDown(with event: NSEvent) {
         guard hit(convert(event.locationInWindow, from: nil)) == -1 else {
             super.rightMouseDown(with: event)
@@ -457,10 +469,28 @@ final class ChromeTabStrip: NSView {
         let note = NSMenuItem(title: Self.codeModeNote, action: nil, keyEquivalent: "")
         note.isEnabled = false
         let menu = NSMenu()
-        menu.items = [plain, code, note]
+        let codex = NSMenuItem(title: "New Codex Tab", action: #selector(newCodexFromMenu), keyEquivalent: "t")
+        codex.keyEquivalentModifierMask = [.command, .shift]
+        codex.target = self
+        let resume = NSMenuItem(title: "Resume Codex…", action: #selector(resumeCodexFromMenu), keyEquivalent: "")
+        resume.target = self
+        menu.items = [plain, code, note, .separator(), codex, resume]
+        let byID = NSMenuItem(title: "Resume Codex from Copied ID", action: #selector(resumeCopiedID), keyEquivalent: "")
+        byID.target = self
+        menu.addItem(byID)
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
+    @objc private func newCodexFromMenu() { onNewCodexTab?() }
+    @objc private func resumeCodexFromMenu() { onResumeCodex?(nil) }
+    @objc private func resumeCopiedID() {
+        guard let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let id = CodexBridge.resumeID(text) else {
+            NSSound.beep()
+            return
+        }
+        onResumeCodex?(id)
+    }
     @objc private func newTabFromMenu() { onNewTab?() }
     @objc private func newCodeModeTabFromMenu() { onNewCodeModeTab?() }
 }
@@ -468,7 +498,7 @@ final class ChromeTabStrip: NSView {
 extension ChromeTabStrip: NSViewToolTipOwner {
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
               userData data: UnsafeMutableRawPointer?) -> String {
-        guard let data else { return "Nouvel onglet (Cmd+T)\nOnglet Code Mode : Option+Cmd+T, Option-clic ou clic droit" }
+        guard let data else { return "Nouvel onglet (Cmd+T)\nOnglet Code Mode : Option+Cmd+T, Option-clic ou clic droit\nCodex: Shift+Cmd+T" }
         let index = Int(bitPattern: data) - 1
         guard titles.indices.contains(index) else { return "" }
         var base = Self.toolTip(index: index, title: titles[index].isEmpty ? "Claude" : titles[index])

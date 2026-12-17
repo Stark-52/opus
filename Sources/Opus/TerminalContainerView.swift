@@ -151,7 +151,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     // Task 6 made binding DIRECT-FIRST: this container knows a private
     // pane's session id the instant it's minted, and binds it immediately
     // (`bindKnownSession`, called right after every `pane.start()`, and
-    // again on every private-pane restart inside `FilteredClaudeTab.restart()`
+    // again on every private-pane restart inside `PrivateTerminalTab.restart()`
     // itself — see that method) instead of waiting on a hook. The shared
     // pane's known id arrives via `sharedBackendDidSpawn`'s notification
     // userInfo. `recordPendingSpawn` + the SessionStart-hook FIFO
@@ -264,6 +264,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let top = ChromeBar(edge: .minY)
         let tabs = ChromeTabStrip(frame: .zero)
         tabs.onSwitch = { [weak self] index in self?.switchTab(to: index) }
+        tabs.onNewCodexTab = { [weak self] in self?.spawnNewTab(codex: .interactive) }
+        tabs.onResumeCodex = { [weak self] id in self?.spawnNewTab(codex: .resume(id)) }
         tabs.onNewTab = { [weak self] in _ = self?.spawnNewTab() }
         tabs.onNewCodeModeTab = { [weak self] in _ = self?.spawnNewTab(codeMode: true) }
         let buttons = ChromeButtonBar(frame: .zero)
@@ -455,7 +457,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             let windows = UsageLimits.current(UsageLimits.read())
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.statusBar.usage = windows
+                self.statusBar.usage = self.activePane?.isCodex == true ? [] : windows
                 self.usageWindows = windows
                 self.tabStrip.weekPercent = windows.first { $0.kind == .sevenDay }?.percent
                 MenuBarAvatar.shared.reportUsage(windows)
@@ -642,6 +644,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// that can change a part, the context refresh and the activity refresh,
     /// so hovering always shows the latest of each.
     private func updateStatusRailTooltip() {
+        if activePane?.isCodex == true {
+            statusBar.tooltipText = nil
+            return
+        }
         let core = ChromeStatus.tooltip(tokens: contextTokens?.tokens, limit: contextTokens?.limit, windows: [])
         let usage = ChromeStatus.tooltip(tokens: nil, limit: nil, windows: usageWindows)
         let lines = [core, activityTooltipLine(activeActivity) ?? "", usage].filter { !$0.isEmpty }
@@ -671,7 +677,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private func makeMoreMenu() -> NSMenu {
         let menu = NSMenu()
         for item in host?.chromeMenuItems() ?? [] { menu.addItem(item) }
-        guard useSharedTab0 else { return menu }
+        guard useSharedTab0, activePane?.isCodex != true else { return menu }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
 
         let bypass = NSMenuItem(title: "Passer les permissions (bypass)",
@@ -698,6 +704,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func toggleReplyDrawer() {
+        guard activePane?.isCodex != true else { return }
         drawerDock?.toggle(.reply)
     }
 
@@ -879,7 +886,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         var seen = Set<String>()
         return tabPanes[activeTabIndex].compactMap { pane in
             let token = ObjectIdentifier(pane.terminal)
-            guard let sessionId = ClaudeStateStore.shared.sessionId(forPaneToken: token),
+            guard let sessionId = sessionId(for: pane),
                   seen.insert(sessionId).inserted   // shared backend: one session, several panes
             else { return nil }
             // The hook says which file it writes to; the derivation below only
@@ -893,6 +900,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     }
 
     func toggleArtifactsDrawer() {
+        guard activePane?.isCodex != true else { return }
         drawerDock?.toggle(.artifacts)
     }
 
@@ -1054,7 +1062,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// swipe's and must not reach the terminal. A gesture counts only if it
     /// starts over the terminal area, drawers included.
     private func handleSwipe(_ event: NSEvent) -> Bool {
-        guard let dock = drawerDock else { return false }
+        guard activePane?.isCodex != true, let dock = drawerDock else { return false }
         guard let phase = Self.swipePhase(phase: event.phase, momentumPhase: event.momentumPhase) else { return false }
         if phase == .began, let lost = swipeTarget {
             // The previous swipe never reported its end: put its drawer back
@@ -1106,6 +1114,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// A plain click: when it landed in Claude Code's input on the live
     /// screen, send the arrow keys that bring the cursor under it.
     private func handlePromptClick(at windowPoint: NSPoint) {
+        guard activePane?.isCodex != true else { return }
         guard tabPanes.indices.contains(activeTabIndex) else { return }
         for pane in tabPanes[activeTabIndex] {
             let terminal = pane.terminal
@@ -1593,8 +1602,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// between prompts is a search in disguise (SwiftTerm's public findNext/
     /// findPrevious scroll to the result; scrollTo(row:) is internal, so the
     /// search engine is the only public scrolling road).
-    func jumpToPreviousPrompt() { _ = activeTerminal?.findPrevious("❯ ") }
-    func jumpToNextPrompt()     { _ = activeTerminal?.findNext("❯ ") }
+    func jumpToPreviousPrompt() { if activePane?.isCodex != true { _ = activeTerminal?.findPrevious("❯ ") } }
+    func jumpToNextPrompt() { if activePane?.isCodex != true { _ = activeTerminal?.findNext("❯ ") } }
 
     /// True while the find bar's field (or its field editor) owns focus.
     /// The key monitors must not act on the live panes in that state.
@@ -1702,19 +1711,29 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
     var activeTerminal: TerminalView? { activePane?.terminal }
 
-    /// A new tab with its own claude. `codeMode` opens it in Claude Code's
-    /// code mode, `prompt` is the task claude starts on, and `activate: false`
-    /// leaves the current tab in front (the bridge opens its tabs in the
-    /// background, so nobody's typing lands in them). Returns the new
-    /// conversation's session id.
+    func toggleClaudeHistory() {
+        guard activePane?.isCodex != true else { return }
+        PromptPalettePanel.shared.toggle()
+    }
+
+    func resumeConversation() {
+        if activePane?.isCodex == true {
+            spawnNewTab(codex: .resume(nil))
+        } else {
+            SessionSwitcherPanel.shared.toggle()
+        }
+    }
+
+    /// Opens a private tab and returns the new conversation's session id
+    /// (the bridge handle for Codex). `codeMode` selects Claude Code's code
+    /// mode and `prompt` is the task the new process starts on. The bridge
+    /// passes activate: false so the current tab keeps the keyboard.
     @discardableResult
-    func spawnNewTab(codeMode: Bool = false, prompt: String? = nil, activate: Bool = true) -> String? {
+    func spawnNewTab(codeMode: Bool = false, prompt: String? = nil, activate: Bool = true,
+                     codex: CodexLaunch? = nil) -> String? {
         let pane = TabPane.makePrivate(frame: terminalFrame(), panel: nil, container: self,
-                                       codeMode: codeMode, prompt: prompt)
-        // Registered for hook attribution: the pid reader is a closure
-        // because the PTY child does not exist yet at this point.
-        ClaudeStateStore.shared.registerPane(
-            ObjectIdentifier(pane.terminal), shellPid: { [weak pane] in pane?.shellPid ?? 0 })
+                                       codeMode: codeMode, prompt: prompt, codex: codex)
+        registerClaudePane(pane)
         styleTerminal(pane.terminal)
         pane.terminal.isHidden = true
         terminalArea.addSubview(pane.terminal)
@@ -1722,7 +1741,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         tabs.append(pane.terminal)
         tabPanes.append([pane])
         tabActivePaneIndex.append(0)
-        tabTitles.append("Claude")
+        tabTitles.append(pane.title)
         recordPendingSpawn(pane)
         bindKnownSession(pane)
         if activate {
@@ -1751,10 +1770,18 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// Return a beat later, so the Return is a key press of its own.
     func submitPrompt(_ text: String, to pane: TabPane) {
         guard let wrapper = pane.wrapper else { return }
-        let enabled = pane.terminal.terminalInputStateSnapshot()?.bracketedPasteMode ?? false
-        wrapper.sendInput(bytes: ArraySlice(Self.bracketedPaste(text, enabled: enabled)))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak wrapper] in
-            wrapper?.sendInput(bytes: ArraySlice<UInt8>([0x0D]))
+        let session = wrapper.sessionId
+        let enabled = pane.isCodex || pane.terminal.terminalInputStateSnapshot()?.bracketedPasteMode == true
+        Self.submitPrompt(text, bracketed: enabled) { [weak wrapper] bytes in
+            guard let wrapper, wrapper.sessionId == session else { return }
+            wrapper.sendInput(bytes: bytes)
+        }
+    }
+
+    static func submitPrompt(_ text: String, bracketed: Bool, send: @escaping (ArraySlice<UInt8>) -> Void) {
+        send(ArraySlice(bracketedPaste(text, enabled: bracketed)))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            send(ArraySlice<UInt8>([0x0D]))
         }
     }
 
@@ -1878,11 +1905,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // first layout pass (which is what makes the UInt16 conversion crash).
         // A split keeps its tab's mode.
         let newPane = TabPane.makePrivate(frame: oldView.frame, panel: nil, container: self,
-                                          codeMode: oldPane.codeMode)
-        // Registered for hook attribution: the pid reader is a closure
-        // because the PTY child does not exist yet at this point.
-        ClaudeStateStore.shared.registerPane(
-            ObjectIdentifier(newPane.terminal), shellPid: { [weak newPane] in newPane?.shellPid ?? 0 })
+                                          codeMode: oldPane.codeMode, codex: oldPane.isCodex ? .interactive : nil)
+        registerClaudePane(newPane)
         styleTerminal(newPane.terminal)
         newPane.start()
         recordPendingSpawn(newPane)
@@ -1958,6 +1982,13 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         guard panes.indices.contains(savedIdx) else { return }
         let pane = panes[savedIdx]
         window?.makeFirstResponder(pane.terminal)
+        buttonBar.showsClaudeDrawers = !pane.isCodex
+        statusBar.usage = pane.isCodex ? [] : usageWindows
+        if pane.isCodex {
+            swipeTarget = nil
+            swipeTracker = DrawerSwipeTracker()
+            drawerDock?.show(.none)
+        }
 
         // The user is now looking at this pane — a `.done`/`.needsInput`
         // dot on it has been "read"; clear it back to idle.
@@ -2132,6 +2163,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// active tab, not just the one on screen, and each pane decides for
     /// itself (via its own `bracketedPasteMode`) whether to wrap.
     func insertIntoActivePane(_ text: String) {
+        guard activePane?.isCodex != true else { return }
         sendToActivePane(text)
     }
 
@@ -2290,17 +2322,26 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
     // MARK: Cockpit — pane↔session binding, tab-bar dots, precise notifications
 
+    /// Hook attribution reads the pid through a closure because the PTY
+    /// child does not exist when the pane is registered.
+    private func registerClaudePane(_ pane: TabPane) {
+        guard !pane.isCodex else { return }
+        ClaudeStateStore.shared.registerPane(
+            ObjectIdentifier(pane.terminal), shellPid: { [weak pane] in pane?.shellPid ?? 0 })
+    }
+
     /// Register a just-spawned pane with the GLOBAL binding registry
     /// (`ClaudeStateStore`, shared by every TerminalContainerView — see its
     /// doc comment for why this moved out of per-container storage). Called
     /// from every pane-spawn call site: bootstrapFirstTab's two branches,
     /// spawnNewTab, splitActivePane.
     private func recordPendingSpawn(_ pane: TabPane) {
+        guard !pane.isCodex else { return }
         ClaudeStateStore.shared.registerPendingSpawn(paneToken: ObjectIdentifier(pane.terminal))
     }
 
     /// Direct-bind (Lot 3, Task 6): a private pane's session id is known the
-    /// instant it's minted (`FilteredClaudeTab.sessionId`) — no need to wait
+    /// instant it's minted (`PrivateTerminalTab.sessionId`), without waiting
     /// on a SessionStart hook. Called right after `pane.start()` at every
     /// private-pane spawn site. No-ops for the shared pane (`pane.wrapper ==
     /// nil`) — that one's id comes from `ClaudeBackend` itself, bound via
@@ -2309,12 +2350,12 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// site (belt and braces) — see `ClaudeStateStore`'s doc comment on why
     /// a redundant pending entry for an already-bound pane is harmless.
     private func bindKnownSession(_ pane: TabPane) {
-        guard let wrapper = pane.wrapper else { return }
+        guard !pane.isCodex, let wrapper = pane.wrapper else { return }
         ClaudeStateStore.shared.bindSession(paneToken: ObjectIdentifier(pane.terminal), sessionId: wrapper.sessionId)
     }
 
     /// The sessionId bound to `pane` — direct-bound at spawn/restart time
-    /// (`bindKnownSession`, `sharedBackendDidSpawn`, `FilteredClaudeTab.restart`)
+    /// (`bindKnownSession`, `sharedBackendDidSpawn`, `PrivateTerminalTab.restart`)
     /// for every known-id case, or matched by the spawn-order FIFO heuristic
     /// as a fallback for the one unknown-id case (`.continueMostRecent`) —
     /// see `ClaudeStateStore.bindOldestPendingSpawn`'s doc comment. Entries
@@ -2322,7 +2363,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// `ClaudeStateStore.paneSessionIds`'s doc comment (where the storage
     /// lives) for why stale entries are accepted as harmless for v1.
     private func sessionId(for pane: TabPane) -> String? {
-        ClaudeStateStore.shared.sessionId(forPaneToken: ObjectIdentifier(pane.terminal))
+        guard !pane.isCodex else { return nil }
+        return ClaudeStateStore.shared.sessionId(forPaneToken: ObjectIdentifier(pane.terminal))
     }
 
     /// One PaneActivity per tab, reflecting that tab's ACTIVE pane's bound
@@ -2332,6 +2374,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// The code mode marker of each tab: a tab is in code mode when its first
     /// pane is (a split keeps its tab's mode).
     private func refreshTabCodeModes() {
+        tabStrip.codexTabs = tabPanes.map { $0.first?.isCodex == true }
         tabStrip.codeModes = tabPanes.map { $0.first?.codeMode ?? false }
     }
 
@@ -2463,7 +2506,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         ClaudeAttention.shared.bellReceived(title: tabTitle(forSessionId: event.sessionId))
     }
 
-    func handlePrivateTabTerminated(_ wrapper: FilteredClaudeTab) {
+    func handlePrivateTabTerminated(_ wrapper: PrivateTerminalTab) {
         // If other live panes exist anywhere in this container, close this
         // pane silently (so the user can keep working in the others). Only
         // when this dying pane is the last live one do we surface the
@@ -2487,7 +2530,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var deadOverlays: [ObjectIdentifier: NSView] = [:]
 
     @objc fileprivate func sharedBackendDidTerminate(_ note: Notification) {
-        // Find tab 0's shared pane (no FilteredClaudeTab wrapper).
+        // Find tab 0's shared pane (no PrivateTerminalTab wrapper).
         guard useSharedTab0,
               tabPanes.indices.contains(0),
               let pane = tabPanes[0].first(where: { $0.wrapper == nil }) else { return }
@@ -2565,7 +2608,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         let subtitle = NSTextField(labelWithString:
             isShared
                 ? "The shared Claude session exited."
-                : "Claude exited in this tab."
+                : (pane.isCodex ? "Codex exited in this tab." : "Claude exited in this tab.")
         )
         subtitle.font = NSFont.systemFont(ofSize: 12)
         subtitle.textColor = OpusTheme.cream(0.65)
@@ -2606,7 +2649,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         }
 
         // Stack vertically — robust on any pane size (no overflow, no clipping).
-        let stack = NSStackView(views: [sleeper, title, subtitle, restartBtn, closeBtn])
+        let stack = NSStackView(views: [title, subtitle, restartBtn, closeBtn])
+        if !pane.isCodex { stack.insertArrangedSubview(sleeper, at: 0) }
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 10
@@ -2678,7 +2722,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         NSApp.terminate(nil)
     }
 
-    func updatePrivateTabTitle(_ wrapper: FilteredClaudeTab) {
+    func updatePrivateTabTitle(_ wrapper: PrivateTerminalTab) {
         for (tabIdx, paneList) in tabPanes.enumerated() {
             guard let pane = paneList.first(where: { $0.wrapper === wrapper }) else { continue }
             pane.title = wrapper.title
@@ -2742,7 +2786,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     /// The single broadcast interception point — called both from this
     /// container's own `send(source:data:)` below (the shared pane's
     /// `TerminalViewDelegate`, since `TabPane.makeShared` sets `terminal.
-    /// terminalDelegate = container`) and from `FilteredClaudeTab.
+    /// terminalDelegate = container`) and from `PrivateTerminalTab.
     /// send(source:data:)` (every private pane's own delegate) for every
     /// keystroke. Returns `true` when `broadcastArmed` and `source` belongs
     /// to the ACTIVE tab — in that case `data` has already been written to

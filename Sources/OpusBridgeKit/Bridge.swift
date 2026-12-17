@@ -20,7 +20,9 @@ public enum BridgeProtocol {
 
 public struct BridgeRequest: Codable, Equatable {
     public enum Op: String, Codable {
-        case ask, reply
+        // A distinct operation makes an older server reject a Codex task
+        // instead of silently routing it to Claude.
+        case ask, askGPT, reply
     }
 
     public var op: Op
@@ -32,13 +34,20 @@ public struct BridgeRequest: Codable, Equatable {
     public var codeMode: Bool
     /// reply: wait for the session's turn to end before answering.
     public var wait: Bool
+    /// New Codex tabs run in the caller's directory. Write access is
+    /// requested for that launch only, independently of saved preferences.
+    public var cwd: String?
+    public var write: Bool
 
-    public init(op: Op, task: String? = nil, session: String? = nil, codeMode: Bool = true, wait: Bool = false) {
+    public init(op: Op, task: String? = nil, session: String? = nil, codeMode: Bool = true, wait: Bool = false,
+                cwd: String? = nil, write: Bool = false) {
         self.op = op
         self.task = task
         self.session = session
         self.codeMode = codeMode
         self.wait = wait
+        self.cwd = cwd
+        self.write = write
     }
 
     /// Missing flags take their defaults, so a client that leaves one out is still understood.
@@ -49,6 +58,23 @@ public struct BridgeRequest: Codable, Equatable {
         session = try c.decodeIfPresent(String.self, forKey: .session)
         codeMode = try c.decodeIfPresent(Bool.self, forKey: .codeMode) ?? true
         wait = try c.decodeIfPresent(Bool.self, forKey: .wait) ?? false
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        write = try c.decodeIfPresent(Bool.self, forKey: .write) ?? false
+    }
+}
+
+/// Resolve relative paths in the client. The server checks the absolute
+/// path again before passing it to the login shell.
+public enum BridgeDirectory {
+    public static func resolve(_ path: String?, relativeTo base: String = FileManager.default.currentDirectoryPath) -> String? {
+        let path = path ?? base
+        guard !path.isEmpty, !path.contains("\0") else { return nil }
+        let absolute = path.hasPrefix("/") ? path : (base as NSString).appendingPathComponent(path)
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: absolute, isDirectory: &directory), directory.boolValue,
+              let resolved = realpath(absolute, nil) else { return nil }
+        defer { free(resolved) }
+        return String(validatingUTF8: resolved)
     }
 }
 
@@ -105,7 +131,7 @@ public struct TurnWatch: Equatable {
         case other
     }
 
-    public enum Outcome: Equatable {
+    public enum Outcome: Equatable, Sendable {
         case done
         case needsInput(message: String)
     }

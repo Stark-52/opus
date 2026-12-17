@@ -4,8 +4,8 @@
 // (hooks): one request per connection, one JSON line in, JSON lines out.
 //
 // BridgeCoordinator does the work on the main thread: it opens a tab in the
-// background with the task as claude's first prompt (or types a follow-up
-// into an idle bridge session), then follows that session's hook events until
+// background with the task as the first prompt (or types a follow-up
+// into an idle bridge session), then follows Claude hooks or a Codex rollout until
 // the turn ends, and sends back the final answer read off the transcript.
 
 import Foundation
@@ -14,7 +14,7 @@ import OpusBridgeKit
 
 final class BridgeServer {
     typealias Reply = (BridgeMessage) -> Void
-    typealias Handler = (BridgeRequest, @escaping Reply) -> Void
+    typealias Handler = @MainActor (BridgeRequest, @escaping Reply) -> Void
 
     private let path: String
     private let handler: Handler
@@ -53,7 +53,7 @@ final class BridgeServer {
             close(listenFD); listenFD = -1
             return
         }
-        // Whoever can connect can start a Claude session: owner only.
+        // Whoever can connect can start a session: owner only.
         chmod(path, 0o600)
         guard listen(listenFD, 8) == 0 else {
             NSLog("Opus BridgeServer: listen() failed errno=\(errno)")
@@ -150,6 +150,7 @@ private final class BridgeConnection {
 }
 
 /// What the bridge does inside Opus. Main thread only.
+@MainActor
 final class BridgeCoordinator {
     static let shared = BridgeCoordinator()
 
@@ -161,17 +162,21 @@ final class BridgeCoordinator {
     }
 
     private var waiters: [Waiter] = []
+    private var codexTabs: [String: CodexBridge] = [:]
 
     private init() {
         NotificationCenter.default.addObserver(forName: .opusClaudeEvent, object: nil, queue: .main) { [weak self] note in
             guard let event = note.userInfo?["event"] as? OpusClaudeEvent else { return }
-            self?.observe(event)
+            MainActor.assumeIsolated { self?.observe(event) }
         }
     }
 
     func handle(_ request: BridgeRequest, reply: @escaping BridgeServer.Reply) {
+        guard (request.op == .askGPT && request.session == nil) || (request.cwd == nil && !request.write) else {
+            return reply(BridgeMessage(kind: .error, message: "Directory and write access require a new Codex tab."))
+        }
         switch request.op {
-        case .ask: ask(request, reply: reply)
+        case .ask, .askGPT: ask(request, reply: reply)
         case .reply: readBack(request, reply: reply)
         }
     }
@@ -181,10 +186,36 @@ final class BridgeCoordinator {
         guard !task.isEmpty else { return reply(BridgeMessage(kind: .error, message: "Tâche vide.")) }
 
         guard let session = request.session else {
-            // A new tab, in the background, with the task as claude's first prompt.
+            let launch: CodexLaunch?
+            let locator: CodexRolloutLocator?
+            if request.op == .askGPT {
+                // Capture the launch boundary before the PTY can create a
+                // rollout. The task must survive argv exactly for matching.
+                guard !task.contains("\0") else {
+                    return reply(BridgeMessage(kind: .error, message: "Codex prompt contains a NUL byte."))
+                }
+                guard let path = request.cwd, path.hasPrefix("/"), let directory = BridgeDirectory.resolve(path) else {
+                    return reply(BridgeMessage(kind: .error, message: "Missing or invalid Codex working directory."))
+                }
+                launch = .bridge(directory: directory, write: request.write)
+                locator = CodexRolloutLocator(directory: directory, task: task)
+            } else {
+                launch = nil
+                locator = nil
+            }
             guard let container = AppDelegate.shared?.bridgeContainer(),
-                  let session = container.spawnNewTab(codeMode: request.codeMode, prompt: task, activate: false) else {
+                  let session = container.spawnNewTab(codeMode: launch == nil && request.codeMode, prompt: task,
+                                                     activate: false, codex: launch) else {
                 return reply(BridgeMessage(kind: .error, message: "Opus n'a aucune fenêtre où ouvrir l'onglet."))
+            }
+            if let locator {
+                guard let pid = container.privatePane(forSession: session)?.shellPid, pid > 0 else {
+                    return reply(BridgeMessage(kind: .error, message: "Codex failed to start."))
+                }
+                let bridge = CodexBridge(session: session) { locator.find() }
+                codexTabs[session] = bridge
+                bridge.start(reply: reply)
+                return
             }
             reply(BridgeMessage(kind: .accepted, session: session))
             waiters.append(Waiter(session: session, watch: TurnWatch(awaitingPrompt: false), transcript: "", reply: reply))
@@ -195,6 +226,18 @@ final class BridgeCoordinator {
         guard let (container, pane) = locate(session) else {
             return reply(BridgeMessage(kind: .error, session: session,
                                        message: "Aucun onglet privé d'Opus ne porte la session \(session)."))
+        }
+        if let bridge = codexTabs[session] {
+            bridge.request(wait: true, submit: { [weak container, weak pane] in
+                guard let container, let pane, pane.wrapper?.sessionId == session, pane.shellPid > 0,
+                      !container.paneHasKeyboardFocus(pane) else { return false }
+                container.submitPrompt(task, to: pane)
+                return true
+            }, reply: reply)
+            return
+        }
+        guard !pane.isCodex, request.op != .askGPT else {
+            return reply(BridgeMessage(kind: .error, session: session, message: "Expected a delegated Codex tab."))
         }
         switch ClaudeStateStore.shared.state(forSessionId: session) {
         case .working:
@@ -215,10 +258,11 @@ final class BridgeCoordinator {
         waiters.append(Waiter(session: session, watch: TurnWatch(awaitingPrompt: true), transcript: "", reply: reply))
     }
 
-    /// The claude behind a delegated session stopped (tab closed, process
+    /// The process behind a delegated session stopped (tab closed, process
     /// ended, restart): whoever waits on it hears so now rather than at its
     /// timeout.
     func sessionEnded(_ session: String) {
+        codexTabs.removeValue(forKey: session)?.stop()
         let ended = waiters.filter { $0.session == session }
         guard !ended.isEmpty else { return }
         waiters.removeAll { $0.session == session }
@@ -231,6 +275,12 @@ final class BridgeCoordinator {
     private func readBack(_ request: BridgeRequest, reply: @escaping BridgeServer.Reply) {
         guard let session = request.session, !session.isEmpty else {
             return reply(BridgeMessage(kind: .error, message: "Session manquante."))
+        }
+        if let bridge = codexTabs[session] {
+            return bridge.request(wait: request.wait, reply: reply)
+        }
+        if session.hasPrefix("codex-") {
+            return CodexBridge.readClosed(session, reply: reply)
         }
         switch ClaudeStateStore.shared.state(forSessionId: session) {
         case .working:
@@ -305,7 +355,7 @@ final class BridgeCoordinator {
         }
     }
 
-    static func readReply(_ url: URL) -> String? {
+    nonisolated static func readReply(_ url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         return ReplyReader.lastReply { budget in

@@ -86,6 +86,8 @@ final class OpusPreferences {
     // MARK: Keys (kept private to force access through the typed properties below)
 
     private enum K {
+        static let codexApproval = "opus.codexApproval"
+        static let codexSandbox = "opus.codexSandbox"
         static let initialCommandPreset   = "opus.initialCommandPreset"
         static let permissionMode         = "opus.permissionMode"
         static let customCommand          = "opus.customCommand"
@@ -156,6 +158,16 @@ final class OpusPreferences {
         let bundled = ["/Applications/\(cli)", "\(home)/Applications/\(cli)"].first(where: isExecutable)
 
         return bundled.map { "'\($0)' -g {target}" } ?? "code -g {target}"
+    }
+
+    var codexApproval: CodexApproval {
+        get { defaults.string(forKey: K.codexApproval).flatMap(CodexApproval.init(rawValue:)) ?? .never }
+        set { write(K.codexApproval, newValue.rawValue) }
+    }
+
+    var codexSandbox: CodexSandbox {
+        get { defaults.string(forKey: K.codexSandbox).flatMap(CodexSandbox.init(rawValue:)) ?? .readOnly }
+        set { write(K.codexSandbox, newValue.rawValue) }
     }
 
     /// `--permission-mode` preset applied to spawned claude processes (global,
@@ -367,7 +379,7 @@ final class OpusPreferences {
     /// command (including its empty-string claude fallback).
     ///
     /// `sessionId` (Lot 3, Task 6): the UUID Opus itself minted for this spawn
-    /// (see `ClaudeBackend.spawn`/`FilteredClaudeTab.sessionId`), passed
+    /// (see `ClaudeBackend.spawn`/`PrivateTerminalTab.sessionId`), passed
     /// straight through as `--session-id` so Opus KNOWS the exact session a
     /// pane belongs to instead of inferring it from a SessionStart hook race
     /// (ClaudeStateStore's spawn-order heuristic, now a fallback — see its
@@ -410,7 +422,7 @@ final class OpusPreferences {
             switch resumeMode {
             case .none:
                 // sessionId is ours (UUID().uuidString.lowercased() — see
-                // ClaudeBackend.spawn/FilteredClaudeTab), never shell-unsafe.
+                // ClaudeBackend.spawn/PrivateTerminalTab), never shell-unsafe.
                 if let sessionId { cmd += " --session-id \(sessionId)" }
             case .continueMostRecent: cmd += " --continue"
             case .resume(let id): cmd += " --resume \(id)"  // IDs are UUID filenames from ClaudeSessionLocator — no shell metachars
@@ -434,7 +446,7 @@ final class OpusPreferences {
     }
 
     /// The actual shell command to run inside the spawned zsh. Private tabs
-    /// (FilteredClaudeTab.start) call this passing the live skip-permissions
+    /// (PrivateTerminalTab.start) call this passing the live skip-permissions
     /// state explicitly and always `resumeMode: .none` — they inherit the
     /// current dangerous-mode/permission-mode flags but never resume, since
     /// `--continue`/`--resume` there would attach the same transcript tab 0
@@ -443,7 +455,7 @@ final class OpusPreferences {
     /// `sessionId` (Lot 3, Task 6) too — `--session-id` always applies to
     /// them, never conditionally.
     ///
-    /// Every spawn path (ClaudeBackend.spawn, FilteredClaudeTab.start) goes
+    /// Every spawn path (ClaudeBackend.spawn, PrivateTerminalTab.start) goes
     /// through here, so this is also where the hooks settings file gets its
     /// pre-flight check: claude HARD-FAILS (exit 1, no session at all) when
     /// --settings points at a file that doesn't exist, so "warmed once at

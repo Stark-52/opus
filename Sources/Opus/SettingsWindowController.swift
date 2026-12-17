@@ -59,6 +59,53 @@ final class SettingsWindowController: NSWindowController {
         tabView.addTabViewItem(generalTab())
         tabView.addTabViewItem(appearanceTab())
         tabView.addTabViewItem(displayTab())
+        tabView.addTabViewItem(codexTab())
+    }
+
+    private func codexTab() -> NSTabViewItem {
+        let item = NSTabViewItem(identifier: "codex")
+        item.label = "Codex"
+        let view = NSView()
+        let title = NSTextField(labelWithString: "Codex bridge (opus-attach ask --gpt)")
+        title.font = .boldSystemFont(ofSize: 13)
+        let approval = NSPopUpButton()
+        approval.addItems(withTitles: CodexApproval.allCases.map(\.rawValue))
+        approval.selectItem(withTitle: OpusPreferences.shared.codexApproval.rawValue)
+        approval.target = self
+        approval.action = #selector(codexApprovalChanged(_:))
+        let sandbox = NSPopUpButton()
+        sandbox.addItems(withTitles: CodexSandbox.allCases.map(\.rawValue))
+        sandbox.selectItem(withTitle: OpusPreferences.shared.codexSandbox.rawValue)
+        sandbox.target = self
+        sandbox.action = #selector(codexSandboxChanged(_:))
+        let hint = NSTextField(wrappingLabelWithString: """
+            Applies to new delegated tabs. Manual tabs use your Codex settings. The bridge starts in the caller’s directory unless you pass --cd.
+
+            Choose never to run without approval prompts. Other policies may pause for input in the tab. Read-only prevents edits. Use --write for a single launch or choose workspace-write here to allow edits by default.
+            """)
+        hint.textColor = .secondaryLabelColor
+        let stack = NSStackView(views: [title, makeFieldLabel("Approval policy"), approval,
+                                        makeFieldLabel("Sandbox"), sandbox, hint])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 20),
+            hint.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -40)
+        ])
+        item.view = view
+        return item
+    }
+
+    @objc private func codexApprovalChanged(_ sender: NSPopUpButton) {
+        OpusPreferences.shared.codexApproval = CodexApproval.allCases[sender.indexOfSelectedItem]
+    }
+
+    @objc private func codexSandboxChanged(_ sender: NSPopUpButton) {
+        OpusPreferences.shared.codexSandbox = CodexSandbox.allCases[sender.indexOfSelectedItem]
     }
 
     private func generalTab() -> NSTabViewItem {

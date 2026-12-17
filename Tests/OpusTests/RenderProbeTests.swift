@@ -38,6 +38,20 @@ enum RenderProbe {
         capture.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", path]
         try capture.run()
         capture.waitUntilExit()
+        if capture.terminationStatus != 0 {
+            // A sandbox can allow AppKit drawing but deny screen capture.
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            window.backgroundColor.setFill()
+            NSRect(origin: .zero, size: NSSize(width: bitmap.pixelsWide, height: bitmap.pixelsHigh))
+                .fill(using: .destinationOver)
+            NSGraphicsContext.restoreGraphicsState()
+            let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try data.write(to: URL(fileURLWithPath: path))
+        }
     }
 
     /// A small solid-gradient PNG on disk, so QuickLook has something to draw.
@@ -66,9 +80,10 @@ final class RenderProbeTests: XCTestCase {
     func testRenderTabStripWithACodeModeTab() throws {
         let out = try folderOrSkip()
         let strip = ChromeTabStrip(frame: .zero)
-        strip.titles = ["Refonte du site", "Analyse des logs"]
-        strip.states = [.working, .needsInput]
-        strip.codeModes = [false, true]
+        strip.titles = ["Refonte du site", "Analyse des logs", "Codex · Tests"]
+        strip.states = [.working, .needsInput, .idle]
+        strip.codeModes = [false, true, false]
+        strip.codexTabs = [false, false, true]
         strip.activeIndex = 1
         try RenderProbe.capture(strip, size: NSSize(width: 520, height: 32),
                                 to: (out as NSString).appendingPathComponent("tab-strip-code-mode.png"))

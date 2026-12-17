@@ -26,14 +26,14 @@ private final class OpusPanel: NSPanel {
 }
 
 
-// Per-tab private claude session for tabs 1+. We can't subclass
+// Private Claude or Codex session for tabs 1+. We can't subclass
 // LocalProcessTerminalView and override `dataReceived(slice:)` (that method is
 // only `public`, not `open`), so we re-implement what LPT does internally:
 // a bare TerminalView paired with our own LocalProcess. The wrapper acts as
 // both LocalProcessDelegate (PTY → terminal) and TerminalViewDelegate
 // (terminal → PTY) and runs the cursor-visibility filter on incoming bytes,
 // keeping the caret visible inside the panel while claude's TUI is active.
-final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDelegate {
+final class PrivateTerminalTab: NSObject, LocalProcessDelegate, TerminalViewDelegate {
     let terminal: TerminalView
     private var process: LocalProcess!
 
@@ -45,65 +45,75 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     weak var container: TerminalContainerView?
     var title: String = "Claude"
 
-    /// This pane's session id (Lot 3, Task 6) — minted fresh per PROCESS, not
-    /// per pane: the initializer mints the FIRST one, and `restart()` mints a
-    /// new one before every respawn (including the `restartFresh()` path,
-    /// which routes through `restart()` via `processTerminated`) since a
-    /// fresh conversation needs a fresh id. Private tabs never resume (see
-    /// `start()`), so this id always gets passed through as `--session-id`.
+    /// Minted per process, not per pane. The initializer mints the first id
+    /// and restart() mints a fresh one for every new conversation, including
+    /// a restartFresh() that comes through processTerminated. Claude receives
+    /// it as --session-id. For Codex this is a bridge handle independent of
+    /// the thread id assigned later by the CLI.
     private(set) var sessionId = UUID().uuidString.lowercased()
+    private(set) var codex: CodexLaunch?
 
     /// This pane runs Claude Code in code mode, for its whole life: a restart
     /// keeps the mode, since the tab was opened as a code mode tab.
     let codeMode: Bool
 
-    /// The task a bridge tab was opened with, given to claude on its first
+    /// The task a bridge tab was opened with, given to the CLI on its first
     /// launch only: a restart must not run it again.
     private var pendingPrompt: String?
 
     init(frame: NSRect, panel: QuickTerminalPanel?, container: TerminalContainerView?,
-         codeMode: Bool = false, prompt: String? = nil) {
+         codeMode: Bool = false, prompt: String? = nil, codex: CodexLaunch? = nil) {
         self.terminal = TerminalView(frame: frame)
-        self.codeMode = codeMode
+        self.codex = codex
+        self.codeMode = codex == nil && codeMode
         self.pendingPrompt = prompt
         self.panel = panel
         self.container = container
         super.init()
+        if codex != nil {
+            sessionId = "codex-" + sessionId
+            title = "Codex"
+        }
         self.process = LocalProcess(delegate: self, dispatchQueue: .main)
         self.terminal.terminalDelegate = self
     }
 
     func start() {
-        // Private tabs inherit the live dangerous-mode state but NEVER resume:
-        // --continue here would attach the same transcript as tab 0 (two
-        // claudes writing one session file). Because resumeMode is always
-        // .none, sessionId always applies — see resolvedSpawnCommand's doc
-        // comment.
-        if codeMode { CodeModeSessions.shared.remember(sessionId) }
-        let prompt = pendingPrompt
+        let prefs = OpusPreferences.shared
+        let command: String
+        if let codex {
+            command = codex.command(directory: prefs.workingDirectory, prompt: pendingPrompt,
+                                    approval: prefs.codexApproval, sandbox: prefs.codexSandbox)
+        } else {
+            // Private Claude tabs inherit the live permission flags but never
+            // resume: --continue could put two claudes on tab 0's session
+            // file, both writing the same transcript. Each gets its own id.
+            if codeMode { CodeModeSessions.shared.remember(sessionId) }
+            command = prefs.resolvedSpawnCommand(
+                skipPermissions: ClaudeBackend.shared.skipPermissionsActive,
+                resumeMode: .none, sessionId: sessionId, codeMode: codeMode, initialPrompt: pendingPrompt)
+        }
         pendingPrompt = nil
         process.startProcess(
             executable: "/bin/zsh",
-            args: ["-l", "-i", "-c", OpusPreferences.shared.resolvedSpawnCommand(
-                skipPermissions: ClaudeBackend.shared.skipPermissionsActive,
-                resumeMode: .none,
-                sessionId: sessionId,
-                codeMode: codeMode,
-                initialPrompt: prompt)],
+            args: ["-l", "-i", "-c", command],
             environment: SpawnEnvironment.make(),
             execName: nil
         )
         if process.shellPid <= 0 {
-            NSLog("FilteredClaudeTab: spawn failed (forkpty returned no pid)")
+            NSLog("PrivateTerminalTab: spawn failed (forkpty returned no pid)")
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                BridgeCoordinator.shared.sessionEnded(self.sessionId)
                 self.container?.handlePrivateTabTerminated(self)
             }
         }
     }
 
-    /// SIGHUP claude so it cleans up TUI state and exits before we drop the pane.
+    /// Finish bridge requests even if the wrapper goes away before the exit
+    /// callback. SIGHUP lets the child clean up its TUI before exiting.
     func terminate() {
+        BridgeCoordinator.shared.sessionEnded(sessionId)
         if process?.shellPid ?? 0 > 0 { kill(process.shellPid, SIGHUP) }
     }
 
@@ -114,8 +124,17 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     /// both are a genuinely NEW conversation for this pane, so a fresh
     /// sessionId is minted here before `start()` passes it through.
     func restart() {
+        BridgeCoordinator.shared.sessionEnded(sessionId)
         self.process = LocalProcess(delegate: self, dispatchQueue: .main)
         sessionId = UUID().uuidString.lowercased()
+        if let codex {
+            self.codex = codex.restarted
+            sessionId = "codex-" + sessionId
+            title = "Codex"
+            container?.updatePrivateTabTitle(self)
+            start()
+            return
+        }
         // The pane keeps its terminal view across respawns — rebind it to the
         // fresh conversation immediately (overwrite-on-rebind is bindSession's
         // documented contract). Covers restartFresh AND the dead-overlay button,
@@ -128,7 +147,7 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     /// processTerminated respawn in the same pane instead of closing it.
     private var isRestarting = false
 
-    /// Kill the running claude and respawn a FRESH session in the same pane.
+    /// Stop the running process and start a fresh session in the same pane.
     /// Used by the restart hotkey/menus when this pane is the active one.
     func restartFresh() {
         if process?.running == true {
@@ -150,7 +169,7 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     // MARK: LocalProcessDelegate
 
     func dataReceived(slice: ArraySlice<UInt8>) {
-        let filtered = QuickTerminalPanel.stripCursorVisibilityToggles(slice)
+        let filtered = codex == nil ? QuickTerminalPanel.stripCursorVisibilityToggles(slice) : Array(slice)
         DispatchQueue.main.async { [weak self] in
             self?.terminal.feed(byteArray: filtered[...])
         }
@@ -160,7 +179,7 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
         // A stale exit callback from a replaced LocalProcess must not act on the pane's fresh session.
         guard source === process else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.process === source else { return }
             // Whoever waits on this conversation through the bridge hears now,
             // not at its timeout: the process behind it is gone.
             BridgeCoordinator.shared.sessionEnded(self.sessionId)
@@ -204,7 +223,7 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {
-        self.title = title
+        self.title = codex == nil || title.hasPrefix("Codex") ? title : (title.isEmpty ? "Codex" : "Codex · " + title)
         // panel host now also routes through container — see Task 13.
         container?.updatePrivateTabTitle(self)
     }
@@ -219,7 +238,7 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
     }
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
     func bell(source: TerminalView) {
-        ClaudeAttention.shared.bellReceived(title: title)
+        if codex == nil { ClaudeAttention.shared.bellReceived(title: title) }
     }
     func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
@@ -231,19 +250,21 @@ final class FilteredClaudeTab: NSObject, LocalProcessDelegate, TerminalViewDeleg
 // vertically via Cmd+D / Cmd+Shift+D (nested NSSplitView). A pane is either:
 // - shared : bare TerminalView fed by ClaudeBackend's subscriber broadcast
 //   (used for tab 0's root, mirrored with Terminal.app via opus-attach)
-// - private: owns its own claude through FilteredClaudeTab
+// - private: owns its own PTY through PrivateTerminalTab
 //   (new tabs spawn one of these; every split also spawns one of these)
 @MainActor
 final class TabPane {
     let terminal: TerminalView
-    let wrapper: FilteredClaudeTab?            // non-nil → private claude
+    let wrapper: PrivateTerminalTab?            // non-nil → private process
 
-    /// The pid of the process actually running claude for this pane. A
+    /// The pid of the process running in this pane. A
     /// private pane owns its own; every shared pane reports the one shared
     /// backend, which is correct because they genuinely are one session.
     var shellPid: Int32 { wrapper?.shellPid ?? ClaudeBackend.shared.shellPid }
     fileprivate var sharedSubscription: UUID?  // non-nil → shared backend
     var title: String = "Claude"
+
+    var isCodex: Bool { wrapper?.codex != nil }
 
     /// Whether this pane's claude runs in code mode: a private pane's own
     /// choice, the shared backend's for a shared pane.
@@ -260,15 +281,16 @@ final class TabPane {
     }
 
     static func makePrivate(frame: NSRect, panel: QuickTerminalPanel?, container: TerminalContainerView?,
-                            codeMode: Bool = false, prompt: String? = nil) -> TabPane {
-        let wrapper = FilteredClaudeTab(frame: frame, panel: panel, container: container,
-                                        codeMode: codeMode, prompt: prompt)
+                            codeMode: Bool = false, prompt: String? = nil, codex: CodexLaunch? = nil) -> TabPane {
+        let wrapper = PrivateTerminalTab(frame: frame, panel: panel, container: container,
+                                        codeMode: codeMode, prompt: prompt, codex: codex)
         return TabPane(frame: frame, wrapper: wrapper)
     }
 
-    private init(frame: NSRect, wrapper: FilteredClaudeTab?) {
+    private init(frame: NSRect, wrapper: PrivateTerminalTab?) {
         if let wrapper {
             self.terminal = wrapper.terminal
+            self.title = wrapper.title
         } else {
             self.terminal = TerminalView(frame: frame)
         }
@@ -277,7 +299,7 @@ final class TabPane {
 
     func start() { wrapper?.start() }
 
-    /// SIGHUP the underlying claude so it cleans up before we drop the pane.
+    /// SIGHUP the underlying process before dropping the pane.
     func terminate() {
         wrapper?.terminate()
     }
@@ -645,9 +667,12 @@ final class QuickTerminalPanel: NSObject {
             }
         }
 
-        // Cmd+Option+T — a new tab in Claude Code's code mode. By key code (T
-        // is 17 in AZERTY and QWERTY alike): with Option held the character
-        // can be a symbol or a dead key.
+        // T is key code 17 on AZERTY and QWERTY. Match the physical key
+        // because Option can turn the character into a symbol or a dead key.
+        if mods == [.command, .shift], ev.keyCode == 17 {
+            container.spawnNewTab(codex: .interactive)
+            return nil
+        }
         if mods == [.command, .option], ev.keyCode == 17 {
             container.spawnNewTab(codeMode: true)
             return nil
@@ -673,7 +698,7 @@ final class QuickTerminalPanel: NSObject {
                 case ",": SettingsWindowController.shared.show(); return nil
                 case "f": container.toggleFindBar(); return nil
                 case "g": container.searchUpInActivePane(); return nil   // Fix 5b (v1.4.1): Cmd+G repeats UP
-                case "k": SessionSwitcherPanel.shared.toggle(); return nil
+                case "k": container.resumeConversation(); return nil
                 default: break
                 }
             }
@@ -727,7 +752,7 @@ final class QuickTerminalPanel: NSObject {
         // machine, any project/session, not just this pane's scrollback.
         if mods == [.command, .shift],
            ev.charactersIgnoringModifiers?.lowercased() == "p" {
-            PromptPalettePanel.shared.toggle(); return nil
+            container.toggleClaudeHistory(); return nil
         }
         // Cmd+Shift+C — toggle the reply drawer: Claude's latest answer
         // with a copy button per block. "C" for Copier; no other Cmd+Shift
@@ -1187,7 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(NSMenuItem.separator())
         let restartDockItem = NSMenuItem(
-            title: "Restart Claude Session",
+            title: "Restart Session",
             action: #selector(restartSessionAction),
             keyEquivalent: ""
         )
@@ -1338,11 +1363,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)  // alert needs key status; the panel is non-activating
         let alert = NSAlert()
-        alert.messageText = "Restart Claude session?"
+        let isCodex = MainActor.assumeIsolated { target?.activePane?.isCodex == true }
+        alert.messageText = isCodex ? "Restart Codex session?" : "Restart Claude session?"
         alert.informativeText =
             "This kills the session in the focused pane and starts a fresh " +
             "conversation. Anything still running in it will be interrupted. " +
-            "The old conversation stays on disk (claude --resume can reopen it)."
+            "The old conversation stays on disk (\(isCodex ? "codex resume" : "claude --resume") can reopen it)."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Restart")
         alert.addButton(withTitle: "Cancel")
@@ -1631,7 +1657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(NSMenuItem.separator())
 
         let restartItem = NSMenuItem(
-            title: "Restart Claude Session",
+            title: "Restart Session",
             action: #selector(restartSessionAction),
             keyEquivalent: "r"
         )

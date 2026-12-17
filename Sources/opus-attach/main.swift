@@ -14,8 +14,8 @@
 //           opus-attach <path>              (custom socket path)
 //           opus-attach send [-n] <text...> (one-shot prompt injection, then exit;
 //                                             -n = don't submit, just type it)
-//           opus-attach ask [--normal] [--to <session>] [--wait <s>] [task...]
-//                                            (hand a task to a new code mode tab
+//           opus-attach ask [--normal | --gpt [--cd <dir>] [--write]] [--to <session>] [--wait <s>] [task...]
+//                                            (hand a task to Claude or Codex
 //                                             in Opus and print its final answer;
 //                                             the task is read on stdin if absent)
 //           opus-attach reply <session> [--wait <s>]
@@ -285,7 +285,7 @@ if isTTY {
 func runBridgeSubcommand(_ arguments: [String]) -> Never {
     signal(SIGPIPE, SIG_IGN)
     let usage = """
-        usage: opus-attach ask [--normal] [--to <session>] [--wait <secondes>] [tâche...]
+        usage: opus-attach ask [--normal | --gpt [--cd <dir>] [--write]] [--to <session>] [--wait <secondes>] [tâche...]
                opus-attach reply <session> [--wait <secondes>]
         """
     func say(_ text: String) { FileHandle.standardError.write(Data(("opus-attach: " + text + "\n").utf8)) }
@@ -295,6 +295,9 @@ func runBridgeSubcommand(_ arguments: [String]) -> Never {
     let isAsk = arguments.first == "ask"
     var waitSeconds = 540.0
     var codeMode = true
+    var gpt = false
+    var directory: String?
+    var writeAccess = false
     var target: String?
     var words: [String] = []
     while !rest.isEmpty {
@@ -304,6 +307,15 @@ func runBridgeSubcommand(_ arguments: [String]) -> Never {
             guard let value = rest.first.flatMap(Double.init), value >= 0 else { fail(usage) }
             waitSeconds = value
             rest.removeFirst()
+        case "--gpt":
+            guard isAsk else { fail(usage) }
+            gpt = true
+        case "--cd":
+            guard let value = rest.first, !value.isEmpty, directory == nil else { fail(usage) }
+            directory = value
+            rest.removeFirst()
+        case "--write":
+            writeAccess = true
         case "--normal":
             codeMode = false
         case "--to":
@@ -318,6 +330,12 @@ func runBridgeSubcommand(_ arguments: [String]) -> Never {
         }
     }
 
+    let newCodex = gpt && target == nil
+    guard !gpt || codeMode, newCodex || (directory == nil && !writeAccess) else { fail(usage) }
+    if newCodex {
+        guard let resolved = BridgeDirectory.resolve(directory) else { fail("Codex working directory does not exist.") }
+        directory = resolved
+    }
     let request: BridgeRequest
     if isAsk {
         var task = words.joined(separator: " ")
@@ -325,7 +343,8 @@ func runBridgeSubcommand(_ arguments: [String]) -> Never {
             task = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
         }
         guard !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { fail(usage) }
-        request = BridgeRequest(op: .ask, task: task, session: target, codeMode: codeMode)
+        request = BridgeRequest(op: gpt ? .askGPT : .ask, task: task, session: target,
+                                codeMode: codeMode, cwd: directory, write: writeAccess)
     } else {
         guard let session = words.first ?? target else { fail(usage) }
         request = BridgeRequest(op: .reply, session: session, wait: waitSeconds > 0)
@@ -386,7 +405,7 @@ func runBridgeSubcommand(_ arguments: [String]) -> Never {
             case .accepted:
                 if isAsk {
                     say(target == nil
-                        ? "session \(id) : onglet \(codeMode ? "Code Mode" : "normal") ouvert dans Opus, en arrière-plan"
+                        ? "session \(id) : onglet \(gpt ? "Codex" : codeMode ? "Code Mode" : "normal") ouvert dans Opus, en arrière-plan"
                         : "session \(id) : suite envoyée dans son onglet")
                 }
                 if waitSeconds == 0 { stillWorking("réponse plus tard : opus-attach reply \(id) --wait 540") }
