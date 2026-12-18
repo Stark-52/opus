@@ -10,7 +10,7 @@
 import Cocoa
 import Carbon
 import SwiftTerm
-import Quartz
+import QuartzCore
 
 // MARK: - Quick Terminal Panel (SwiftTerm embedded)
 
@@ -414,6 +414,11 @@ enum PanelGeometryDefaults {
 }
 
 final class QuickTerminalPanel: NSObject {
+    // Stationary and transient are mutually exclusive in Mission Control.
+    static let spaceBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces, .transient, .fullScreenAuxiliary, .canJoinAllApplications
+    ]
+
     private let panel: OpusPanel
     private var blurView: NSVisualEffectView!
     private var tintView: NSView!
@@ -430,14 +435,14 @@ final class QuickTerminalPanel: NSObject {
             wantsVisible = visible
         }
 
-        func isShown(orderedIn: Bool, alpha: CGFloat) -> Bool {
-            wantsVisible && orderedIn && alpha == 1
+        func isShown(orderedIn: Bool, alpha: CGFloat, onActiveSpace: Bool = true) -> Bool {
+            wantsVisible && orderedIn && alpha == 1 && onActiveSpace
         }
     }
 
     private var presentation = Presentation()
     var isVisible: Bool {
-        presentation.isShown(orderedIn: panel.isVisible, alpha: panel.alphaValue)
+        presentation.isShown(orderedIn: panel.isVisible, alpha: panel.alphaValue, onActiveSpace: panel.isOnActiveSpace)
     }
     var terminalContainer: TerminalContainerView { container }
     private var suppressResizeSave = false
@@ -466,7 +471,8 @@ final class QuickTerminalPanel: NSObject {
         panel.hasShadow = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .transient, .fullScreenAuxiliary]
+        panel.collectionBehavior = Self.spaceBehavior
+        panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         // Prevent macOS auto-window-tabbing UI from appearing with terminal titles.
         panel.tabbingMode = .disallowed
@@ -556,6 +562,7 @@ final class QuickTerminalPanel: NSObject {
         // Give ourselves a 600ms grace period — Space-transition resigns key
         // briefly, but the panel should remain visible on the new Space.
         ignoreResignKeyUntil = Date().addingTimeInterval(0.6)
+        if isVisible { container.redrawTerminals() }
     }
 
     @objc private func panelDidResize() {
@@ -845,6 +852,10 @@ final class QuickTerminalPanel: NSObject {
     }
 
     private func show() {
+        if panel.isVisible && !panel.isOnActiveSpace {
+            FilePreview.dismiss(in: panel)
+            panel.orderOut(nil)
+        }
         presentation.setVisible(true)
         let screen = activeScreen()
         let screenFrame = screen.visibleFrame
@@ -874,7 +885,7 @@ final class QuickTerminalPanel: NSObject {
         // takes keyboard focus without activating Opus as the foreground app.
         panel.orderFrontRegardless()
         panel.makeKey()
-        container.focusInput()
+        container.resumeInput()
 
         // The panel is a non-activating NSPanel, so didBecomeActiveNotification
         // doesn't fire when it's revealed — clear the attention badge here too.
@@ -896,6 +907,7 @@ final class QuickTerminalPanel: NSObject {
         }
 
         presentation.setVisible(false)
+        FilePreview.dismiss(in: panel)
         let closing = presentation
         let duration = Self.animateSlide(panel, showing: false)
         guard duration > 0 else {
@@ -950,31 +962,25 @@ final class QuickTerminalPanel: NSObject {
     /// left Opus. That is an in-app focus move, not the user going to another
     /// application, and it must NOT collapse the panel. Everything else keeps
     /// behaving exactly as it did.
-    /// Quick Look can claim key later than the deferred check, or close
-    /// before it. Remember a handoff observed during the notification.
+    /// The preview can close before the deferred check runs.
     static func shouldAutohideOnResign(visible: Bool,
                                        pinned: Bool,
                                        spaceSwitchInFlight: Bool,
                                        keyStillWithinOpus: Bool,
-                                       quickLookVisible: Bool = false,
+                                       previewOpen: Bool = false,
                                        previewTakingFocus: Bool = false) -> Bool {
         guard visible else { return false }
         if spaceSwitchInFlight { return false }   // Space transition, not a focus change
         if pinned { return false }                // pinned = never autohide
-        if previewTakingFocus || quickLookVisible { return false }
+        if previewTakingFocus || previewOpen { return false }
         return !keyStillWithinOpus
     }
 
-    // Guarded on `sharedPreviewPanelExists()` first: calling `shared()`
-    // unconditionally would CREATE the panel, and creating one to ask whether
-    // one is up would make the answer always yes.
-    private var quickLookVisible: Bool {
-        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true
-    }
+    private var previewOpen: Bool { FilePreview.current?.parent === panel }
 
     @objc private func panelDidResignKey() {
         let outgoing = presentation
-        let previewTakingFocus = container.isOpeningPreview || quickLookVisible
+        let previewTakingFocus = previewOpen
 
         // Deferred by one runloop turn on purpose. AppKit delivers
         // didResignKey to the OLD key window BEFORE the new one takes key, so
@@ -1011,7 +1017,7 @@ final class QuickTerminalPanel: NSObject {
                 // either — deferring the decision is what makes that case
                 // visible at all.
                 keyStillWithinOpus: NSApp.keyWindow != nil,
-                quickLookVisible: self.quickLookVisible,
+                previewOpen: self.previewOpen,
                 previewTakingFocus: previewTakingFocus
             ) else { return }
             self.hide()

@@ -11,7 +11,6 @@
 // never an error path taken when something goes wrong.
 
 import AppKit
-import Quartz
 import QuickLookThumbnailing
 import OpusArtifactsKit
 import OpusSearchKit
@@ -67,11 +66,7 @@ final class ArtifactsDrawerView: NSView {
     private var syncingSelection = false
     private var lastTableWidth: CGFloat = 0
 
-    /// Whether THIS drawer currently drives the shared QuickLook panel.
-    /// Tracked explicitly rather than inferred from the panel's `dataSource`,
-    /// because giving ownership up that way meant nil-ing the data source,
-    /// and a panel with no data source closes itself.
-    private var ownsPreview = false
+    private var steppingPreviewFilter = false
 
     private let header = NSTextField(labelWithString: "")
     private let emptyLabel = NSTextField(labelWithString: "No artifacts in this session")
@@ -462,16 +457,6 @@ final class ArtifactsDrawerView: NSView {
     /// the finding this replaced: a hidden field with active constraints
     /// still reserves its 34pt band, so hiding it bought nothing but a
     /// state machine), so focusing is the whole job.
-    /// Build the shared QuickLook panel ahead of time, without showing it.
-    /// `QLPreviewPanel.shared()` is what creates it, and creating it is the
-    /// slow part: doing that on the keypress made the preview feel sluggish,
-    /// and doing it in the same turn as showing it was what made the first
-    /// press fail outright. Called when the drawer opens, so the cost lands
-    /// somewhere nobody is waiting.
-    func warmPreviewPanel() {
-        _ = QLPreviewPanel.shared()
-    }
-
     func focusFilter() {
         window?.makeFirstResponder(filterField)
     }
@@ -643,194 +628,54 @@ extension ArtifactsDrawerView: NSMenuDelegate, ArtifactMenuTarget {
     func menuCopyLink() { if let a = selectedArtifact { ArtifactActions.copyLink(a) } }
 }
 
-// MARK: - QuickLook
+// MARK: - File preview
 
-// Quick Look drops a directly assigned data source without a controller.
-// The focused table puts this drawer ahead of the attachment shelf's
-// controller in the responder chain.
 extension ArtifactsDrawerView {
-    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        return true
-    }
-
-    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        ownsPreview = true
-        panel.dataSource = self
-        panel.delegate = self
-    }
-
-    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        // Give up ownership WITHOUT clearing the panel's data source. Clearing
-        // it leaves the panel with nothing to show, which closes it, and this
-        // method is also called when the panel merely takes key status away
-        // from the drawer's own window. Tearing down here is how a preview
-        // could kill itself the instant it opened.
-        ownsPreview = false
-    }
-}
-
-extension ArtifactsDrawerView: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    /// Space previews the selected row, exactly like the Finder. Only when
-    /// the TABLE has focus: with the filter field focused, space is a space.
-    func handleSpace() -> Bool {
-        guard window?.firstResponder === tableView,
-              let artifact = selectedArtifact,
-              artifact.resolvedPath != nil
-        else { return false }
-        guard let panel = QLPreviewPanel.shared() else { return false }
-        // Only order it front. The data source and delegate are set from
-        // `beginPreviewPanelControl` below, not here: the panel walks the
-        // responder chain for a controller when it opens, and if it does not
-        // find one it clears whatever was assigned and closes itself again.
-        // Assigning directly and skipping the protocol is what made the
-        // preview flash open and vanish.
-        // Both halves are needed, and each was established by removing it and
-        // watching what broke.
-        //
-        // The one-turn deferral is what makes a SINGLE press work. Ordering
-        // the panel front from inside the key-handling turn does not survive;
-        // one turn later, once the key-window transition has settled, it does.
-        // Removing it brought the two-press behaviour straight back even with
-        // the panel already built, which disproved the first explanation that
-        // this was only about the panel being created too late.
-        //
-        // `warmPreviewPanel()`, called when the drawer opens, is what makes it
-        // FAST. Building the shared panel is the expensive part, and doing it
-        // on the keypress is what made the preview feel sluggish.
-        // Scheduled in the COMMON run loop modes, not through
-        // DispatchQueue.main. Both hand the work to the main thread, but a
-        // main-queue block only runs in the run loop's DEFAULT mode: while
-        // AppKit is inside an event-tracking mode, which it can be during key
-        // handling, that block waits for the mode to end. That wait is the
-        // lag, and it is why one press felt slower than two presses of the
-        // very same code path a tenth of a second apart. Common modes include
-        // tracking, so this runs at the next turn whatever mode we are in.
-        RunLoop.main.perform(inModes: [.common]) { panel.makeKeyAndOrderFront(nil) }
-        return true
-    }
-
-    /// Exactly one item: whatever the drawer has selected. The panel briefly
-    /// held the WHOLE previewable list instead, to make the arrow keys work
-    /// at all, and that is what has to be given up to get the mapping this
-    /// drawer wants. A panel holding several items keeps left and right
-    /// for its own navigation and only forwards the keys it has no use for,
-    /// so left and right could never mean anything else. With a single item
-    /// there is nothing for it to navigate, every arrow arrives in
-    /// `previewPanel(_:handle:)` below, and the drawer decides what each one
-    /// means.
-    ///
-    /// Navigation therefore moves the SELECTION and the panel follows, which
-    /// is also why the highlighted row now tracks the preview instead of
-    /// staying behind: the selection is the state, not a copy of it.
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        selectedArtifact?.resolvedPath == nil ? 0 : 1
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+    private var previewURL: URL? {
         guard let path = selectedArtifact?.resolvedPath, ArtifactClassifier.allowsPreview(path) else { return nil }
-        return URL(fileURLWithPath: path) as NSURL
+        return URL(fileURLWithPath: path)
     }
 
-    /// Every key the panel does not consume itself lands here. Up and down
-    /// walk the rows, left and right walk the chips, which is the same
-    /// mapping the drawer has when the panel is closed: one gesture, one
-    /// meaning, whether or not a preview happens to be open.
-    ///
-    /// Anything else is handed back untouched, so Escape still closes the
-    /// panel, Space still toggles it and Cmd+W still belongs to the app.
-    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        guard event?.type == .keyDown else { return false }
-        switch event.keyCode {
-        case 125: return moveSelection(step: 1, previewableOnly: true)      // Down
-        case 126: return moveSelection(step: -1, previewableOnly: true)     // Up
-        case 124: return stepPreviewKindFilter(direction: 1)   // Right
-        case 123: return stepPreviewKindFilter(direction: -1)  // Left
+    func handleSpace() -> Bool {
+        guard window?.firstResponder === tableView, let url = previewURL else { return false }
+        FilePreview.present(url, from: self, navigate: { [weak self] key in
+            self?.navigatePreview(key) ?? false
+        }, restoreInput: { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.tableView)
+        })
+        return true
+    }
+
+    private func navigatePreview(_ key: UInt16) -> Bool {
+        switch key {
+        case 125: return moveSelection(step: 1, previewableOnly: true)
+        case 126: return moveSelection(step: -1, previewableOnly: true)
+        case 124: return stepPreviewKindFilter(direction: 1)
+        case 123: return stepPreviewKindFilter(direction: -1)
         default: return false
         }
     }
 
-    /// Steps the chips from inside an open preview, counting only artifacts
-    /// QuickLook can show. Links are a real category in the drawer and a dead
-    /// end in the panel, so the chip row is walked differently depending on
-    /// which one is asking.
     private func stepPreviewKindFilter(direction: Int) -> Bool {
+        // Filtering can clear the selection before the new chip picks its first file.
+        steppingPreviewFilter = true
         let previewable = textFiltered.filter { $0.resolvedPath != nil }
-        select(kindFilter: ArtifactKindFilter.step(from: kindFilter,
-                                                   direction: direction,
-                                                   keeping: previewable))
-        // `applyFilter` restores the selection by identity, so a file present
-        // in both chips stays on screen and the preview does not flicker.
-        // When it is gone, start at the top of the new chip rather than
-        // leaving the panel with nothing.
+        select(kindFilter: ArtifactKindFilter.step(from: kindFilter, direction: direction, keeping: previewable))
         if selectedArtifact?.resolvedPath == nil { moveSelection(step: 1, previewableOnly: true) }
+        steppingPreviewFilter = false
+        reloadPreviewIfOpen()
         return true
     }
 
-    /// Where the panel grows FROM. Only the source rect, deliberately not the
-    /// transition image: supplying an image made the open drag, because it
-    /// forced an icon fetch and an extra composite before anything could
-    /// move. The rect alone costs nothing and is what makes the entrance read
-    /// as coming out of the row rather than appearing from nowhere.
-    ///
-    /// Resolved from the item the panel hands in rather than from
-    /// `selectedArtifact`, so the rect describes what is actually being shown
-    /// even if the selection moved between the panel asking and the frame
-    /// being needed.
-    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {
-        guard let url = item as? URL ?? (item as? NSURL) as URL?,
-              let artifact = displayOrder.first(where: { $0.resolvedPath == url.path }),
-              let row = row(showing: artifact.key),
-              let window = tableView.window
-        else { return .zero }
-        let strip = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? ArtifactImageStripView
-        if let strip, let tile = strip.tileFrame(for: artifact.key) {
-            return window.convertToScreen(strip.convert(tile, to: nil))
-        }
-        return window.convertToScreen(tableView.convert(tableView.rect(ofRow: row), to: nil))
-    }
-
-    /// The shared panel is process-wide, but this app runs TWO independent
-    /// `TerminalContainerView`s at once (main window + Quick Terminal panel),
-    /// each with its own `ArtifactsDrawerView`. Ownership must be checked
-    /// before acting: without this, one window's drawer closing or
-    /// refreshing could reload or order out a preview that a DIFFERENT
-    /// window's drawer currently owns. Whoever last pressed Space in
-    /// `handleSpace()` set `panel.dataSource = self`, so `dataSource` is the
-    /// ownership record — checked here, not re-decided.
-    private func ownsPreviewPanel() -> Bool { ownsPreview }
-
-    /// Re-queries the panel's data source (`numberOfPreviewItems`,
-    /// `previewItemAt:`, both of which read `selectedArtifact` live) so an
-    /// already-open panel catches up with whatever is selected NOW. A no-op
-    /// whenever no panel has ever been created or the existing one isn't
-    /// showing, so this is safe to call from every refresh and every
-    /// selection change, not just the ones that happen to matter.
     func reloadPreviewIfOpen() {
-        // `sharedPreviewPanelExists()` first: it's the only one of these
-        // three checks that can be answered WITHOUT instantiating a panel.
-        // `.isVisible` and `.dataSource` both call `QLPreviewPanel.shared()`,
-        // which lazily creates the singleton on first touch — reordering
-        // either ahead of the exists check would create a panel just to
-        // learn that none exists.
-        guard QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible else { return }
-        guard ownsPreviewPanel() else { return }
-        QLPreviewPanel.shared().reloadData()
+        guard !steppingPreviewFilter, let preview = FilePreview.owned(by: self) else { return }
+        guard let url = previewURL else { preview.close(); return }
+        preview.displayFile(url)
     }
 
-    /// Closes an open preview so it doesn't outlive the drawer it belongs
-    /// to. Called from the dock's occupant-change seam (TerminalContainerView),
-    /// not from `toggleArtifactsDrawer` directly, because that seam fires for
-    /// every route that stops showing the artifacts drawer — the hotkey, the
-    /// reply drawer taking the dock instead, anything else DrawerDock ever
-    /// grows — while `toggleArtifactsDrawer` only covers its own call site.
     func closePreviewIfOpen() {
-        // Same three-check order as reloadPreviewIfOpen, same reason: exists
-        // first so a nonexistent panel is never instantiated just to be
-        // inspected, then visible, then ownership last since it's the check
-        // that matters only once the first two already hold.
-        guard QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible else { return }
-        guard ownsPreviewPanel() else { return }
-        QLPreviewPanel.shared().orderOut(nil)
+        FilePreview.owned(by: self)?.close()
     }
 }
 

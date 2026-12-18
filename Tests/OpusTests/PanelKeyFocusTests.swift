@@ -20,6 +20,7 @@ final class PanelKeyFocusTests: XCTestCase {
         var state = QuickTerminalPanel.Presentation()
         state.setVisible(true)
         XCTAssertFalse(state.isShown(orderedIn: false, alpha: 1))
+        XCTAssertFalse(state.isShown(orderedIn: true, alpha: 1, onActiveSpace: false))
         XCTAssertFalse(state.isShown(orderedIn: true, alpha: 0))
         XCTAssertFalse(state.isShown(orderedIn: true, alpha: 0.4))
         XCTAssertTrue(state.isShown(orderedIn: true, alpha: 1))
@@ -95,33 +96,23 @@ final class PanelKeyFocusTests: XCTestCase {
             visible: true, pinned: false, spaceSwitchInFlight: true, keyStillWithinOpus: false))
     }
 
-    func testQuickLookPreviewSuppressesTheAutohide() {
-        // Space opens a QuickLook preview, which takes key status. The panel
-        // then folded and took the drawer with it, and the preview died with
-        // the window that held its data source, so the preview appeared to
-        // flash open and vanish.
-        //
-        // keyStillWithinOpus is false here on purpose: that is the value the
-        // deferred check actually observes, because QLPreviewPanel takes key
-        // more than one runloop turn later and NSApp.keyWindow is still nil
-        // when the decision is made. Suppressing on the preview being up is
-        // what makes this independent of that timing.
+    func testPreviewSuppressesTheAutohide() {
         XCTAssertFalse(QuickTerminalPanel.shouldAutohideOnResign(
             visible: true, pinned: false, spaceSwitchInFlight: false,
-            keyStillWithinOpus: false, quickLookVisible: true))
+            keyStillWithinOpus: false, previewOpen: true))
     }
 
     func testPreviewHandoffSurvivesAGapWithNoKeyWindowOrVisiblePreview() {
         XCTAssertFalse(QuickTerminalPanel.shouldAutohideOnResign(
             visible: true, pinned: false, spaceSwitchInFlight: false,
-            keyStillWithinOpus: false, quickLookVisible: false, previewTakingFocus: true))
+            keyStillWithinOpus: false, previewOpen: false, previewTakingFocus: true))
     }
 
-    func testQuickLookNotUpLeavesTheAutohideAlone() {
+    func testClosedPreviewLeavesTheAutohideAlone() {
         // Regression guard: the new term must not become a blanket excuse.
         XCTAssertTrue(QuickTerminalPanel.shouldAutohideOnResign(
             visible: true, pinned: false, spaceSwitchInFlight: false,
-            keyStillWithinOpus: false, quickLookVisible: false))
+            keyStillWithinOpus: false, previewOpen: false))
     }
 
     func testAnAlreadyHiddenPanelIsNeverHiddenAgain() {

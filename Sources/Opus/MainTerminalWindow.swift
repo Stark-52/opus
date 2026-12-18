@@ -224,6 +224,7 @@ final class MainTerminalWindow: NSWindowController, TerminalContainerHost {
 
     func toggle() {
         if window?.isVisible == true {
+            FilePreview.dismiss(in: window)
             window?.orderOut(nil)
         } else {
             show()

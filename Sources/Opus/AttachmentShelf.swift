@@ -1,6 +1,4 @@
-import OpusArtifactsKit
 import AppKit
-import Quartz
 
 struct AttachmentReturn {
     enum Action { case pass, consume, insert }
@@ -229,42 +227,4 @@ private final class AttachmentCard: NSView {
     required init?(coder: NSCoder) { fatalError() }
     @objc private func previewClicked() { preview?() }
     @objc private func removeClicked() { remove?() }
-}
-
-extension TerminalContainerView: QLPreviewPanelDataSource {
-    func previewAttachment(_ url: URL) {
-        guard activeTerminal != nil else { return }
-        isOpeningPreview = true
-        focusInput()
-        previewURL = url
-        RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            guard let self else { return }
-            defer { self.isOpeningPreview = false }
-            guard self.previewURL == url, let panel = QLPreviewPanel.shared() else { return }
-            panel.updateController()
-            panel.reloadData()
-            panel.makeKeyAndOrderFront(nil)
-        }
-    }
-
-    func dismissAttachmentPreview() {
-        guard previewURL != nil else { return }
-        previewURL = nil
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(),
-           panel.dataSource === self { panel.orderOut(nil) }
-    }
-
-    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { previewURL != nil }
-
-    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        panel.delegate = nil
-        panel.dataSource = self
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewURL == nil ? 0 : 1 }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        guard let url = previewURL, !previewFromReply || ArtifactClassifier.allowsPreview(url.path) else { return nil }
-        return url as NSURL
-    }
 }

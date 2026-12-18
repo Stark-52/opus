@@ -28,9 +28,6 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private let shelf = AttachmentShelf(frame: .zero)
     private var attachmentReturn = AttachmentReturn()
     private var shelfHeight: NSLayoutConstraint!
-    var previewURL: URL?
-    var previewFromReply = false
-    var isOpeningPreview = false
     /// Layout A's toolbar: the tabs on the left, the buttons on the right.
     private var topBar: ChromeBar!
     private var tabStrip: ChromeTabStrip!
@@ -275,8 +272,8 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         shelf.onInsert = { [weak self] in self?.insertAttachments() }
         shelf.onRemove = { [weak self] id in self?.activePane?.attachments.remove(id) }
         shelf.onPreview = { [weak self] url in
-            self?.previewFromReply = false
-            self?.previewAttachment(url)
+            guard let self, self.activeTerminal != nil else { return }
+            FilePreview.present(url, from: self.shelf) { [weak self] in self?.resumeInput() }
         }
         applyChromeLayout(OpusPreferences.shared.chromeLayout)
         shelfHeight.isActive = true
@@ -300,15 +297,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             drawerWidth,
             drawer.bottomAnchor.constraint(equalTo: area.bottomAnchor)
         ])
-        drawer.onPreview = { [weak self] url in
-            self?.previewFromReply = true
-            self?.previewAttachment(url)
-        }
-        drawer.onDismiss = { [weak self] in
-            guard let self, self.previewFromReply else { return }
-            self.previewFromReply = false
-            self.dismissAttachmentPreview()
-        }
+        bindPreview(to: drawer)
         drawer.onOlder = { [weak self] in self?.refreshReplyDrawer(older: true) }
         replyDrawer = drawer
 
@@ -387,17 +376,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
                 if occupant == .artifacts {
                     self.refreshArtifacts()
-                    // Pay for QuickLook's setup here rather than on the
-                    // keypress that wants to use it.
-                    self.artifactsDrawer.warmPreviewPanel()
                 } else {
-                    // Every route out of the artifacts drawer lands here
-                    // (the hotkey, the reply drawer taking the dock instead,
-                    // anything else DrawerDock ever grows), unlike
-                    // toggleArtifactsDrawer, which only covers its own call
-                    // site. An open QuickLook preview has no other owner
-                    // telling it to close, so it would otherwise float on
-                    // over a drawer that's no longer there.
                     self.artifactsDrawer.closePreviewIfOpen()
                 }
             })
@@ -430,9 +409,22 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     // and de-duplicating would mean threading cross-container coordination
     // through for a cost that was never real to begin with.
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window, let window {
+            FilePreview.dismiss(in: window)
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+            center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
+        if let window {
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didChangeOcclusionStateNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowRevealed), name: name, object: window)
+            }
             startContextMeterTimer()
             if reader == nil { restoreReading() }
         } else {
@@ -1879,6 +1871,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         // sees it in `tabPanes[activeTabIndex]` and clears its border too.
         broadcastArmed = false
 
+        if pane === activePane { FilePreview.dismiss(in: window) }
         if readingPane === pane { endReading() }
         pane.terminate()
 
@@ -2005,6 +1998,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
     func switchTab(to index: Int) {
         guard tabs.indices.contains(index) else { return }
+        FilePreview.dismiss(in: window)
         endReading()
         closeFindBarIfOpen()
         // Cockpit (Lot 3, Task 7): any tab change disarms broadcast. This
@@ -2231,7 +2225,9 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 
     private func refreshAttachments() {
         let entries = activePane?.attachments.entries ?? []
-        if !previewFromReply, !entries.contains(where: { $0.item?.url == previewURL }) { dismissAttachmentPreview() }
+        if let preview = FilePreview.owned(by: shelf), !entries.contains(where: { $0.item?.url == preview.url }) {
+            preview.close()
+        }
         shelf.isHidden = entries.isEmpty
         shelfHeight.constant = entries.isEmpty ? 0 : AttachmentShelf.height
         shelf.display(entries)
@@ -3009,6 +3005,32 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
 }
 
 extension TerminalContainerView {
+    private func bindPreview(to conversation: ConversationView) {
+        conversation.onPreview = { [weak self, weak conversation] url in
+            guard let self, let conversation, self.activeTerminal != nil,
+                  ArtifactClassifier.allowsPreview(url.path) else { return }
+            FilePreview.present(url, from: conversation) { [weak self] in self?.resumeInput() }
+        }
+        conversation.onDismiss = { [weak conversation] in
+            if let conversation { FilePreview.owned(by: conversation)?.close() }
+        }
+    }
+
+    @objc private func windowRevealed() {
+        if window?.occlusionState.contains(.visible) == true { redrawTerminals() }
+    }
+
+    // AppKit invalidation alone repaints SwiftTerm's last snapshot after occlusion.
+    func redrawTerminals() {
+        guard tabPanes.indices.contains(activeTabIndex) else { return }
+        for pane in tabPanes[activeTabIndex] { pane.terminal.requestRedraw() }
+    }
+
+    func resumeInput() {
+        focusInput()
+        redrawTerminals()
+    }
+
     func focusInput() {
         if let reader { window?.makeFirstResponder(reader.prompt) }
         else if let terminal = activeTerminal { window?.makeFirstResponder(terminal) }
@@ -3086,7 +3108,7 @@ extension TerminalContainerView {
         view.prompt.attach = { [weak self] input in self?.receive(input) }
         view.onSubmit = { [weak self] in self?.submitReadingPrompt() }
         view.onOlder = { [weak self] in self?.readConversation(older: true) }
-        view.onPreview = replyDrawer.onPreview
+        bindPreview(to: view)
         drawerDock?.show(.none)
         focusInput()
         readingTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] timer in
@@ -3103,7 +3125,6 @@ extension TerminalContainerView {
         readingPane?.readingDraft = reader.prompt.string
         readingPane = nil
         reader.stopMedia()
-        dismissAttachmentPreview()
         reader.removeFromSuperview()
         self.reader = nil
         terminalArea.alphaValue = 1
