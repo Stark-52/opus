@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Opus
 
@@ -14,6 +15,51 @@ import XCTest
 /// when key leaves for another application) was measured with a standalone
 /// AppKit probe — see panelDidResignKey's comment and palette-fix-report.md.
 final class PanelKeyFocusTests: XCTestCase {
+
+    func testToggleRevealsAnOrderedOutOrTransparentPanelDespiteAShowRequest() {
+        var state = QuickTerminalPanel.Presentation()
+        state.setVisible(true)
+        XCTAssertFalse(state.isShown(orderedIn: false, alpha: 1))
+        XCTAssertFalse(state.isShown(orderedIn: true, alpha: 0))
+        XCTAssertFalse(state.isShown(orderedIn: true, alpha: 0.4))
+        XCTAssertTrue(state.isShown(orderedIn: true, alpha: 1))
+    }
+
+    func testRapidReversalsInvalidatePendingResignAndOrderOut() {
+        var state = QuickTerminalPanel.Presentation()
+        state.setVisible(true)
+        let resign = state
+        state.setVisible(false)
+        let closing = state
+        XCTAssertFalse(state.isShown(orderedIn: true, alpha: 1))
+
+        state.setVisible(true)
+        XCTAssertNotEqual(state, resign)
+        XCTAssertNotEqual(state, closing)
+        XCTAssertTrue(state.isShown(orderedIn: true, alpha: 1))
+        state.setVisible(false)
+        XCTAssertNotEqual(state, closing)
+    }
+
+    func testReversingTheSlideRestoresOpacityWithoutWaitingForAnimationCompletion() throws {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView?.wantsLayer = true
+        let layer = try XCTUnwrap(panel.contentView?.layer)
+        QuickTerminalPanel.animateSlide(panel, showing: false)
+        XCTAssertEqual(panel.alphaValue, 1)
+        let keys = try XCTUnwrap(layer.animationKeys())
+        XCTAssertEqual(keys.count, 1)
+
+        panel.alphaValue = 0
+        QuickTerminalPanel.animateSlide(panel, showing: true)
+        XCTAssertEqual(panel.alphaValue, 1)
+        XCTAssertEqual(layer.animationKeys(), keys)
+        XCTAssertEqual(layer.opacity, 1)
+        XCTAssertTrue(CATransform3DIsIdentity(layer.transform))
+        let key = try XCTUnwrap(keys.first)
+        XCTAssertTrue(try XCTUnwrap(layer.animation(forKey: key)).isRemovedOnCompletion)
+    }
 
     // MARK: shouldAutohideOnResign
 
@@ -63,6 +109,12 @@ final class PanelKeyFocusTests: XCTestCase {
         XCTAssertFalse(QuickTerminalPanel.shouldAutohideOnResign(
             visible: true, pinned: false, spaceSwitchInFlight: false,
             keyStillWithinOpus: false, quickLookVisible: true))
+    }
+
+    func testPreviewHandoffSurvivesAGapWithNoKeyWindowOrVisiblePreview() {
+        XCTAssertFalse(QuickTerminalPanel.shouldAutohideOnResign(
+            visible: true, pinned: false, spaceSwitchInFlight: false,
+            keyStillWithinOpus: false, quickLookVisible: false, previewTakingFocus: true))
     }
 
     func testQuickLookNotUpLeavesTheAutohideAlone() {

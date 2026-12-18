@@ -420,11 +420,25 @@ final class QuickTerminalPanel: NSObject {
     private var imageBgView: NSImageView!
     private var container: TerminalContainerView!
     private var keyMonitor: Any?
-    private var visible = false
-    /// Bumped by every show()/hide() — a hide completion whose generation is
-    /// stale (a show ran since) must NOT orderOut the panel.
-    private var animationGeneration = 0
-    var isVisible: Bool { visible }
+
+    struct Presentation: Equatable {
+        private var generation = 0
+        private var wantsVisible = false
+
+        mutating func setVisible(_ visible: Bool) {
+            generation += 1
+            wantsVisible = visible
+        }
+
+        func isShown(orderedIn: Bool, alpha: CGFloat) -> Bool {
+            wantsVisible && orderedIn && alpha == 1
+        }
+    }
+
+    private var presentation = Presentation()
+    var isVisible: Bool {
+        presentation.isShown(orderedIn: panel.isVisible, alpha: panel.alphaValue)
+    }
     var terminalContainer: TerminalContainerView { container }
     private var suppressResizeSave = false
 
@@ -814,12 +828,12 @@ final class QuickTerminalPanel: NSObject {
     }
 
     func toggle() {
-        visible ? hide() : show()
+        isVisible ? hide() : show()
     }
 
     /// Shows the panel, and leaves it be when it is already up.
     func reveal() {
-        if !visible { show() }
+        if !isVisible { show() }
     }
 
     // The "mouse" screen — matches Ghostty's quick-terminal-screen=mouse so the
@@ -831,7 +845,7 @@ final class QuickTerminalPanel: NSObject {
     }
 
     private func show() {
-        animationGeneration += 1
+        presentation.setVisible(true)
         let screen = activeScreen()
         let screenFrame = screen.visibleFrame
         let size = PanelGeometryDefaults.clamped(
@@ -849,21 +863,10 @@ final class QuickTerminalPanel: NSObject {
         // since macOS 14+, so we do CA directly).
         suppressResizeSave = true
         panel.setFrame(target, display: true)
-        suppressResizeSave = false  // cleared before any early-return guards below
+        suppressResizeSave = false
         panel.contentView?.wantsLayer = true
 
-        guard let layer = panel.contentView?.layer else { return }
-        // A raced hide() leaves its fill-forward "slideOut" attached (its
-        // completion is generation-suppressed) — sweep it before animating in.
-        layer.removeAnimation(forKey: "slideOut")
-        let translateUp = CATransform3DMakeTranslation(0, h, 0)
-
-        // Start hidden: translated above + alpha 0
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.transform = translateUp
-        panel.alphaValue = 0
-        CATransaction.commit()
+        Self.animateSlide(panel, showing: true)
 
         // orderFrontRegardless + makeKey shows the panel on the CURRENT Space
         // without triggering a Space switch back to the panel's "home Space".
@@ -872,28 +875,6 @@ final class QuickTerminalPanel: NSObject {
         panel.orderFrontRegardless()
         panel.makeKey()
         container.focusInput()
-        visible = true
-
-        // CABasicAnimation for slide
-        let slide = CABasicAnimation(keyPath: "transform")
-        slide.fromValue = NSValue(caTransform3D: translateUp)
-        slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        slide.duration = 0.22
-        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        slide.fillMode = .both
-        layer.add(slide, forKey: "slideIn")
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.transform = CATransform3DIdentity
-        CATransaction.commit()
-
-        // Parallel alpha fade-in — combined with the slide for a clean show.
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
 
         // The panel is a non-activating NSPanel, so didBecomeActiveNotification
         // doesn't fire when it's revealed — clear the attention badge here too.
@@ -914,35 +895,48 @@ final class QuickTerminalPanel: NSObject {
             AppDelegate.shared?.resizeClaudeForFrontmostApp()
         }
 
-        guard let layer = panel.contentView?.layer else {
-            visible = false
+        presentation.setVisible(false)
+        let closing = presentation
+        let duration = Self.animateSlide(panel, showing: false)
+        guard duration > 0 else {
             panel.orderOut(nil)
             return
         }
-        let h = panel.frame.height
-        visible = false
 
-        // Slide content back up + fade out
-        let slide = CABasicAnimation(keyPath: "transform")
-        slide.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
-        slide.toValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0, h, 0))
-        slide.duration = 0.18
-        slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        slide.fillMode = .both
-        slide.isRemovedOnCompletion = false
-        layer.add(slide, forKey: "slideOut")
-
-        animationGeneration += 1
-        let gen = animationGeneration
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            guard let self, self.animationGeneration == gen, !self.visible else { return }
+        // A stalled display animation must not leave the window ordered in.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self, self.presentation == closing else { return }
             self.panel.orderOut(nil)
-            self.panel.contentView?.layer?.removeAllAnimations()
-        })
+            self.panel.contentView?.layer?.removeAnimation(forKey: Self.slideKey)
+        }
+    }
+
+    private static let slideKey = "terminalSlide"
+
+    // A window fade can leave a restored panel transparent. One layer key
+    // replaces both effects on reversal without changing the model opacity.
+    @discardableResult
+    static func animateSlide(_ panel: NSPanel, showing: Bool) -> TimeInterval {
+        if showing { panel.alphaValue = 1 }
+        guard let layer = panel.contentView?.layer else { return 0 }
+        let height = panel.frame.height
+        let move = CABasicAnimation(keyPath: "transform.translation.y")
+        move.fromValue = showing ? height : 0
+        move.toValue = showing ? 0 : height
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = showing ? 0 : 1
+        fade.toValue = showing ? 1 : 0
+
+        let group = CAAnimationGroup()
+        group.duration = showing ? 0.22 : 0.18
+        move.duration = group.duration
+        fade.duration = group.duration
+        group.animations = [move, fade]
+        group.timingFunction = CAMediaTimingFunction(name: showing ? .easeOut : .easeIn)
+        group.fillMode = .both
+        group.isRemovedOnCompletion = showing
+        layer.add(group, forKey: slideKey)
+        return group.duration
     }
 
     /// Pure decision behind `panelDidResignKey` — see that method for how each
@@ -956,28 +950,32 @@ final class QuickTerminalPanel: NSObject {
     /// left Opus. That is an in-app focus move, not the user going to another
     /// application, and it must NOT collapse the panel. Everything else keeps
     /// behaving exactly as it did.
-    /// `quickLookVisible` is the newest term. Space opens a QuickLook
-    /// preview, which takes key status away from the panel; the panel folded,
-    /// took the drawer with it, and the preview died along with the window
-    /// that owned its data source, so it read as a preview that flashed open
-    /// and vanished. `keyStillWithinOpus` does not save it: the decision is
-    /// deferred by exactly one runloop turn, and QLPreviewPanel takes key
-    /// later than that, so NSApp.keyWindow is still nil when the question is
-    /// asked. Suppressing on the preview being up is what makes this correct
-    /// regardless of how long the panel takes to claim focus.
+    /// Quick Look can claim key later than the deferred check, or close
+    /// before it. Remember a handoff observed during the notification.
     static func shouldAutohideOnResign(visible: Bool,
                                        pinned: Bool,
                                        spaceSwitchInFlight: Bool,
                                        keyStillWithinOpus: Bool,
-                                       quickLookVisible: Bool = false) -> Bool {
+                                       quickLookVisible: Bool = false,
+                                       previewTakingFocus: Bool = false) -> Bool {
         guard visible else { return false }
         if spaceSwitchInFlight { return false }   // Space transition, not a focus change
         if pinned { return false }                // pinned = never autohide
-        if quickLookVisible { return false }      // our own preview holds focus
+        if previewTakingFocus || quickLookVisible { return false }
         return !keyStillWithinOpus
     }
 
+    // Guarded on `sharedPreviewPanelExists()` first: calling `shared()`
+    // unconditionally would CREATE the panel, and creating one to ask whether
+    // one is up would make the answer always yes.
+    private var quickLookVisible: Bool {
+        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true
+    }
+
     @objc private func panelDidResignKey() {
+        let outgoing = presentation
+        let previewTakingFocus = container.isOpeningPreview || quickLookVisible
+
         // Deferred by one runloop turn on purpose. AppKit delivers
         // didResignKey to the OLD key window BEFORE the new one takes key, so
         // NSApp.keyWindow is not authoritative yet at this point — measured
@@ -1002,9 +1000,9 @@ final class QuickTerminalPanel: NSObject {
         // every branch of which requires a VISIBLE surface. Hiding here on
         // Cmd+Shift+P is what made a picked prompt vanish into nothing.
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.presentation == outgoing else { return }
             guard Self.shouldAutohideOnResign(
-                visible: self.visible,
+                visible: self.isVisible,
                 pinned: OpusPreferences.shared.panelPinned,
                 spaceSwitchInFlight: (self.ignoreResignKeyUntil ?? .distantPast) > Date(),
                 // Any Opus window, INCLUDING the panel itself: a resign
@@ -1013,12 +1011,8 @@ final class QuickTerminalPanel: NSObject {
                 // either — deferring the decision is what makes that case
                 // visible at all.
                 keyStillWithinOpus: NSApp.keyWindow != nil,
-                // Guarded on `sharedPreviewPanelExists()` first: calling
-                // `shared()` unconditionally would CREATE the panel, and
-                // creating one here to ask whether one is up would make the
-                // answer always yes.
-                quickLookVisible: QLPreviewPanel.sharedPreviewPanelExists()
-                    && QLPreviewPanel.shared().isVisible
+                quickLookVisible: self.quickLookVisible,
+                previewTakingFocus: previewTakingFocus
             ) else { return }
             self.hide()
         }
@@ -1386,12 +1380,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the alert's suppression checkbox ("Don't ask again") and the
     /// Settings checkbox both drive `OpusPreferences.confirmRestart`.
     func restartSessionRequested() {
-        // Resolve the target BEFORE the confirm alert can run — the alert
-        // steals key status (NSApp.activate + runModal), which drives
-        // QuickTerminalPanel.panelDidResignKey() → hide() → visible = false
-        // synchronously. Resolving after the alert would then see the panel
-        // as not visible and fall through to the shared-backend fallback
-        // even when a private pane was actually focused.
+        // Resolve the target BEFORE the confirm alert runs: the alert takes key
+        // status (NSApp.activate + runModal), and resolving afterwards could
+        // miss the private pane that was focused and fall through to the
+        // shared backend.
         let target = activeRestartContainer()
         guard OpusPreferences.shared.confirmRestart else {
             fireRestart(target)
@@ -1410,6 +1402,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "Cancel")
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Don't ask again"
+        // A pinned terminal stays at floating level throughout the modal loop.
+        alert.window.level = .modalPanel
         let response = alert.runModal()
         if alert.suppressionButton?.state == .on {
             OpusPreferences.shared.confirmRestart = false

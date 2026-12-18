@@ -30,6 +30,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
     private var shelfHeight: NSLayoutConstraint!
     var previewURL: URL?
     var previewFromReply = false
+    var isOpeningPreview = false
     /// Layout A's toolbar: the tabs on the left, the buttons on the right.
     private var topBar: ChromeBar!
     private var tabStrip: ChromeTabStrip!
