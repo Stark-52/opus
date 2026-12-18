@@ -86,6 +86,36 @@ final class RenderProbeTests: XCTestCase {
         return folder
     }
 
+    @MainActor
+    func testRenderImageZoom() throws {
+        let out = try folderOrSkip()
+        let grid = NSImage(size: NSSize(width: 1920, height: 1080), flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            for index in 0..<36 {
+                let cell = NSRect(x: (index % 6) * 320, y: (index / 6) * 180, width: 320, height: 180)
+                NSColor(hue: CGFloat(index) / 36, saturation: 0.55, brightness: 0.65, alpha: 1).setFill()
+                cell.insetBy(dx: 4, dy: 4).fill()
+                ("Vue \(index + 1)" as NSString).draw(at: NSPoint(x: cell.minX + 24, y: cell.midY),
+                    withAttributes: [.font: NSFont.systemFont(ofSize: 28, weight: .semibold),
+                                     .foregroundColor: NSColor.white])
+                ("Détail à vérifier, 12 pt" as NSString).draw(at: NSPoint(x: cell.minX + 24, y: cell.midY - 20),
+                    withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.white])
+            }
+            return true
+        }
+        let image = try XCTUnwrap(NSImage(data: XCTUnwrap(grid.tiffRepresentation)))
+        let frame = NSRect(x: 0, y: 0, width: 800, height: 540)
+        let view = ImageZoomView(frame: frame, image: image)
+        let window = RenderProbe.present(view, size: frame.size)
+        defer { window.close() }
+        for state in ["fit", "zoomed"] {
+            if state == "zoomed" { view.magnification = view.minMagnification * 4 }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            try RenderProbe.snapshot(window, to: (out as NSString).appendingPathComponent("image-\(state).png"))
+        }
+    }
+
     func testRenderTabStripWithACodeModeTab() throws {
         let out = try folderOrSkip()
         let strip = ChromeTabStrip(frame: .zero)

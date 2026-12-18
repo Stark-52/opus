@@ -45,7 +45,7 @@ final class FilePreviewTests: XCTestCase {
             XCTAssertEqual(host.childWindows, [preview])
             XCTAssertTrue(preview.styleMask.contains(.nonactivatingPanel))
             XCTAssertTrue(preview.collectionBehavior.contains(host.collectionBehavior))
-            XCTAssertTrue((preview.contentView as? NSScrollView)?.documentView is NSImageView)
+            XCTAssertTrue((preview.contentView as? ImageZoomView)?.documentView is NSImageView)
             XCTAssertTrue(preview.isVisible)
             let before = host.focusRequests
             if !NSScreen.screens.isEmpty { XCTAssertTrue(preview.isKeyWindow) }
@@ -59,6 +59,50 @@ final class FilePreviewTests: XCTestCase {
             XCTAssertEqual(restored, 1)
             XCTAssertGreaterThan(host.focusRequests, before)
             if !NSScreen.screens.isEmpty { XCTAssertTrue(host.isKeyWindow) }
+        }
+    }
+
+    func testImageKeysAndSteppingToAnotherFileResetZoom() throws {
+        try withHost { _, view, image in
+            let other = URL(fileURLWithPath: RenderProbe.image(named: UUID().uuidString + ".png",
+                                                               in: NSTemporaryDirectory(), hue: 0.6))
+            defer { try? FileManager.default.removeItem(at: other) }
+            FilePreview.present(image, from: view, navigate: { code in
+                guard code == 124 else { return false }
+                FilePreview.current?.displayFile(other)
+                return true
+            }) {}
+            let preview = try XCTUnwrap(FilePreview.current)
+            @MainActor func key(_ code: UInt16, _ mods: NSEvent.ModifierFlags, text: String = "?") throws {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods,
+                    timestamp: 0, windowNumber: preview.windowNumber, context: nil, characters: text,
+                    charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+                preview.sendEvent(event)
+            }
+            // Without a screen, AppKit constrains the panel to a zero-height content area.
+            let size = NSSize(width: 480, height: 320)
+            preview.contentView?.setFrameSize(size)
+            let first = try XCTUnwrap(preview.contentView as? ImageZoomView)
+            for (plus, minus, mods): (UInt16, UInt16, NSEvent.ModifierFlags) in [
+                (24, 27, .command), (69, 78, .numericPad), (69, 78, [.numericPad, .command])
+            ] {
+                try key(plus, mods)
+                XCTAssertGreaterThan(first.magnification, first.minMagnification)
+                try key(minus, mods)
+                XCTAssertEqual(first.magnification, first.minMagnification, accuracy: 0.00001)
+            }
+            try key(24, .command)
+            try key(29, .command)
+            XCTAssertEqual(first.magnification, first.minMagnification, accuracy: 0.00001)
+            try key(24, .command)
+            try key(124, [])
+            let next = try XCTUnwrap(preview.contentView as? ImageZoomView)
+            next.setFrameSize(size)
+            XCTAssertEqual(preview.url, other)
+            XCTAssertFalse(first === next)
+            XCTAssertEqual(next.magnification, next.minMagnification, accuracy: 0.00001)
+            try key(13, .command, text: "w")
+            XCTAssertNil(FilePreview.current)
         }
     }
 

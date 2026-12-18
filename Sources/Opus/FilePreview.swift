@@ -88,19 +88,7 @@ final class FilePreview: NSPanel {
         let bounds = contentView?.bounds ?? .zero
         (contentView as? QLPreviewView)?.close()
         if ArtifactClassifier.defaultIsImage(next.path), let image = NSImage(contentsOf: next) {
-            // Keep the entire image in this window, including on full-screen Spaces.
-            let scroll = NSScrollView(frame: bounds)
-            scroll.drawsBackground = false
-            scroll.allowsMagnification = true
-            scroll.minMagnification = 1
-            scroll.maxMagnification = 8
-            let picture = NSImageView(frame: scroll.contentView.bounds)
-            picture.imageScaling = .scaleProportionallyUpOrDown
-            picture.animates = true
-            picture.image = image
-            picture.autoresizingMask = [.width, .height]
-            scroll.documentView = picture
-            contentView = scroll
+            contentView = ImageZoomView(frame: bounds, image: image)
         } else if let view = QLPreviewView(frame: bounds, style: .normal) {
             view.shouldCloseWithWindow = false
             contentView = view
@@ -116,6 +104,7 @@ final class FilePreview: NSPanel {
                 if !event.isARepeat { close() }
                 return
             }
+            if let image = contentView as? ImageZoomView, image.handleKey(event.keyCode, mods: mods) { return }
             if mods.isEmpty, navigate?(event.keyCode) == true { return }
         }
         super.sendEvent(event)
