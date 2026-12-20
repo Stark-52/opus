@@ -57,7 +57,8 @@ final class ReplyDrawerView: ConversationView {
     }
 
     override func present(_ history: ReadingHistory) {
-        guard let preview = prepared, let text = preview.answer?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !history.hasNewer, let preview = prepared,
+              let text = preview.answer?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
         else { super.present(history); return }
         guard let last = history.turns.last else { return }
         let match = history.turns.last { $0.answer?.text?.hasSuffix(text) == true }
@@ -70,7 +71,8 @@ final class ReplyDrawerView: ConversationView {
             } else {
                 turns.append(preview)
             }
-            display(turns, codex: history.codex, hasOlder: history.hasOlder)
+            let limit = refreshRequest == .latest ? ReadingHistory.pageSize : ReadingHistory.capacity
+            display(Array(turns.suffix(limit)), codex: history.codex, hasOlder: history.hasOlder || turns.count > limit)
             return
         }
         prepared = nil

@@ -21,7 +21,10 @@ struct CodexRollout {
     private(set) var starts = 0
     private var resumedAt: Date?
 
-    init(resumedAt: Date? = nil) { self.resumedAt = resumedAt }
+    init(resumedAt: Date? = nil, cwd: String? = nil) {
+        self.resumedAt = resumedAt
+        self.cwd = cwd
+    }
 
     var activity: PaneActivity {
         switch state {
@@ -37,7 +40,7 @@ struct CodexRollout {
     private var partial = Data()
     private(set) var latestReply: String?
     private(set) var replyDirectory: String?
-    private var cwd: String?
+    private(set) var cwd: String?
     private(set) var offset: UInt64 = 0
     private var inode: ino_t?
 

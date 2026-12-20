@@ -63,16 +63,86 @@ final class ReadingHistoryTests: XCTestCase {
         let bottom = feed.turns.last?.id
         try append(ask(9))
         try append(say("Answer 9"))
-        try feed.read(file, older: true, working: false, pageSize: 3)
+        try feed.read(file, request: .older, working: false, pageSize: 3)
         XCTAssertEqual(feed.turns.count, 7)
         XCTAssertEqual(feed.turns[5].id, bottom)
-        try feed.read(file, older: true, working: false, pageSize: 3)
+        try feed.read(file, request: .older, working: false, pageSize: 3)
         XCTAssertFalse(feed.hasOlder)
         XCTAssertEqual(feed.turns.compactMap { $0.answer?.text }, (1...9).map { "Answer \($0)" })
         let offset = feed.offset
-        try feed.read(file, working: false)
+        try feed.read(file, request: .stay, working: false, pageSize: 3)
         XCTAssertEqual(feed.offset, offset)
         XCTAssertEqual(Set(feed.turns.map(\.id)).count, 9)
+    }
+
+    func testSlidingWindowInBothDirectionsWithLiveAppends() throws {
+        for codex in [false, true] {
+            try Data().write(to: file)
+            var history = ReadingHistory(codex: codex, directory: directory)
+            func add(_ n: Int) throws {
+                if codex {
+                    try append("""
+                    {"type":"event_msg","payload":{"type":"task_started","turn_id":"\(n)"}}
+                    {"type":"event_msg","payload":{"type":"user_message","message":"Question \(n)"}}
+                    {"type":"event_msg","payload":{"type":"task_complete","turn_id":"\(n)","last_agent_message":"Answer \(n)"}}
+                    """)
+                } else {
+                    try append(ask(n))
+                    try append(say("Answer \(n)"))
+                }
+            }
+            func check(_ request: ReadingHistory.Request, _ range: ClosedRange<Int>, line: UInt = #line) throws {
+                try history.read(file, request: request, working: false, pageSize: 3)
+                XCTAssertEqual(history.turns.map(\.prompt), range.map { "Question \($0)" }, line: line)
+                XCTAssertEqual(history.turns.compactMap { $0.answer?.text }, range.map { "Answer \($0)" }, line: line)
+                XCTAssertEqual(history.hasOlder, range.lowerBound > 1, line: line)
+            }
+            for n in 1...15 { try add(n) }
+            try check(.latest, 13...15)
+            let id = history.turns[1].id
+            try add(16)
+            try check(.latest, 14...16)
+            XCTAssertEqual(history.turns.first?.id, id)
+            try check(.older, 11...16)
+            try check(.older, 8...16)
+            try add(17)
+            try check(.stay, 8...16)
+            XCTAssertTrue(history.hasNewer)
+            try check(.older, 5...13)
+            try check(.older, 2...10)
+            try check(.older, 1...9)
+            try add(18)
+            try check(.stay, 1...9)
+            try check(.newer, 4...12)
+            try check(.newer, 7...15)
+            try check(.newer, 10...18)
+            XCTAssertFalse(history.hasNewer)
+            try check(.latest, 16...18)
+            try check(.older, 13...18)
+            try check(.older, 10...18)
+            try check(.older, 7...15)
+            try check(.latest, 16...18)
+            for n in 19...50 { try add(n) }
+            try check(.latest, 48...50)
+            try check(.older, 45...50)
+        }
+    }
+
+    func testForwardPageKeepsUnfinishedClaudeAnswerPending() throws {
+        var history = ReadingHistory(codex: false, directory: directory)
+        for n in 1...9 {
+            try append(ask(n))
+            try append(say("Answer \(n)"))
+        }
+        for request in [ReadingHistory.Request.latest, .older, .older, .older] {
+            try history.read(file, request: request, working: true, pageSize: 2)
+        }
+        XCTAssertTrue(history.hasNewer)
+        try history.read(file, request: .newer, working: true, pageSize: 2)
+        XCTAssertFalse(history.hasNewer)
+        XCTAssertNil(history.turns.last?.answer)
+        try history.read(file, working: false, pageSize: 2)
+        XCTAssertEqual(history.turns.compactMap { $0.answer?.text }, ["Answer 8", "Answer 9"])
     }
 
     func testIncompleteTailAndReplacedSession() throws {
@@ -129,7 +199,7 @@ final class ReadingHistoryTests: XCTestCase {
         }
         try feed.read(file, working: false, pageSize: 2)
         XCTAssertEqual(feed.turns.map(\.prompt), ["Question 3", "Question 4"])
-        try feed.read(file, older: true, working: false, pageSize: 2)
+        try feed.read(file, request: .older, working: false, pageSize: 2)
         XCTAssertEqual(feed.turns.compactMap { $0.answer?.text }, (1...4).map { "Answer \($0)" })
     }
 
@@ -209,7 +279,7 @@ final class ReadingViewTests: XCTestCase {
         reader.display(turns, codex: true, hasOlder: true)
         XCTAssertEqual(scroll.contentView.bounds.maxY, document.frame.height, accuracy: 1)
         var older = 0
-        reader.onOlder = { older += 1 }
+        reader.onPage = { _ in older += 1 }
         document.scroll(NSPoint(x: 0, y: 10))
         NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
         XCTAssertEqual(older, 1)

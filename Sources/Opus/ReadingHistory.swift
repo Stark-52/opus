@@ -21,12 +21,23 @@ struct ReadingTurn {
 }
 
 struct ReadingHistory {
+    static let pageSize = 8
+    static let pageCount = 3
+    static let capacity = pageCount * pageSize
+    enum Request {
+        case latest, stay, older, newer
+
+        var isPaging: Bool { self == .older || self == .newer }
+    }
+
     let codex: Bool
     let directory: String
     private(set) var turns: [ReadingTurn] = []
     private(set) var activity: String?
     private(set) var offset: UInt64 = 0
+    private(set) var hasNewer = false
     private var start: UInt64 = 0
+    private var fileSize: UInt64 = 0
     private var inode: UInt64?
     private var pending: [String] = []
     private var unpublished = false
@@ -108,14 +119,20 @@ struct ReadingHistory {
         var cursor = end
         var fragment = Data()
         var remaining = count
-        start = 0
-        scan: while cursor > 0 {
-            let size = Int(min(cursor, 128 * 1024))
+        let lowerBound = offset
+        scan: while cursor > lowerBound {
+            let size = Int(min(cursor - lowerBound, 128 * 1024))
             cursor -= UInt64(size)
             try file.seek(toOffset: cursor)
             var data = try file.read(upToCount: size) ?? Data()
+            // A writer may have flushed only part of the last JSON line.
+            if offset == lowerBound {
+                guard let nl = data.lastIndex(of: 10) else { continue }
+                offset = cursor + UInt64(nl + 1)
+                data = data.prefix(nl + 1)
+            }
             data.append(fragment)
-            let first = cursor == 0 ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
+            let first = cursor == lowerBound ? 0 : (data.firstIndex(of: 10).map { $0 + 1 } ?? data.count)
             fragment = data.prefix(first)
             for line in data[first...].split(separator: 10).reversed() {
                 let position = cursor + UInt64(line.startIndex)
@@ -130,62 +147,93 @@ struct ReadingHistory {
                 }
             }
         }
-        // Resumed tabs can launch in a different directory. Older rollouts
-        // sometimes give the working directory only in their first record.
-        if codex && start > 0 {
-            try file.seek(toOffset: 0)
-            if let header = try file.read(upToCount: 65536), let end = header.firstIndex(of: 10),
-               let meta = Record(header[..<end], at: 0, codex: true), meta.row["type"] as? String == "session_meta" {
-                rollout.consume(meta.row)
-            }
+        if remaining == 0 {
+            turns.removeAll()
+            pending = []
+            unpublished = false
         }
+        if codex && lowerBound == 0 && start > 0 { try readMetadata(file) }
         for record in records.reversed() { consume(record) }
     }
 
-    mutating func read(_ url: URL, older: Bool = false, working: Bool, pageSize: Int = 12) throws {
+    // Resumed tabs can launch in a different directory. Older rollouts
+    // sometimes give the working directory only in their first record.
+    private mutating func readMetadata(_ file: FileHandle) throws {
+        try file.seek(toOffset: 0)
+        if let header = try file.read(upToCount: 65536), let end = header.firstIndex(of: 10),
+           let meta = Record(header[..<end], at: 0, codex: true), meta.row["type"] as? String == "session_meta" {
+            rollout.consume(meta.row)
+        }
+    }
+
+    mutating func read(_ url: URL, request: Request = .latest, working: Bool, pageSize: Int = pageSize) throws {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var info = stat()
         guard fstat(file.fileDescriptor, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
         let size = UInt64(info.st_size)
-        if inode != info.st_ino || size < offset {
+        if inode != info.st_ino || size < fileSize || (request == .latest && hasNewer) {
             self = ReadingHistory(codex: codex, directory: directory)
             inode = info.st_ino
         }
-        if offset == size && !older {
-            if !working { finishClaude() }
-            return
-        }
-        if older && hasOlder {
-            var history = ReadingHistory(codex: codex, directory: directory)
-            try history.page(file, before: start, count: pageSize)
-            history.finishClaude()
-            turns.insert(contentsOf: history.turns, at: 0)
-            start = history.start
-        }
-        if offset == 0 {
-            var cursor = size
-            while cursor > 0 {
-                let length = min(cursor, 65536)
-                cursor -= length
-                try file.seek(toOffset: cursor)
-                if let chunk = try file.read(upToCount: Int(length)), let nl = chunk.lastIndex(of: 10) {
-                    offset = cursor + UInt64(nl + 1)
-                    break
+        fileSize = size
+        let capacity = Self.pageCount * pageSize
+        if offset == 0 || request == .latest {
+            // After a long gap, decode at most a page of new turns.
+            if size > offset { try page(file, before: size, count: pageSize) }
+        } else {
+            if request == .older && hasOlder {
+                var history = ReadingHistory(codex: codex, directory: directory)
+                try history.page(file, before: start, count: pageSize)
+                history.finishClaude()
+                turns.insert(contentsOf: history.turns, at: 0)
+                start = history.start
+                if turns.count > capacity {
+                    offset = turns[capacity].id
+                    if codex { rollout = CodexRollout(cwd: turns[capacity].directory) }
+                    turns.removeLast(turns.count - capacity)
+                    hasNewer = true
+                    pending = []
+                    unpublished = false
                 }
             }
-            try page(file, before: offset, count: pageSize)
-        } else if size > offset {
-            try file.seek(toOffset: offset)
-            let data = try file.read(upToCount: Int(size - offset)) ?? Data()
-            if let nl = data.lastIndex(of: 10) {
-                for line in data[...nl].split(separator: 10) {
-                    if let record = Record(line, at: offset + UInt64(line.startIndex), codex: codex) { consume(record) }
-                }
-                offset += UInt64(nl + 1)
+            if request == .newer || !hasNewer, size > offset {
+                let limit = request == .newer ? turns.count + pageSize : capacity
+                try append(file, until: size, limit: limit)
             }
         }
-        if !working { finishClaude() }
+        if !working || hasNewer { finishClaude() }
+        let keep = request == .latest ? pageSize : capacity
+        if turns.count > keep {
+            turns.removeFirst(turns.count - keep)
+            start = turns[0].id
+        }
+    }
+
+    // Stop before the next prompt. The cursor then doubles as the resume
+    // point for scrolling down, even if the file grows while reading back.
+    private mutating func append(_ file: FileHandle, until end: UInt64, limit: Int) throws {
+        try file.seek(toOffset: offset)
+        var data = Data()
+        var cursor = offset
+        hasNewer = false
+        while cursor < end {
+            guard let chunk = try file.read(upToCount: Int(min(end - cursor, 128 * 1024))), !chunk.isEmpty else { break }
+            cursor += UInt64(chunk.count)
+            data.append(chunk)
+            guard let nl = data.lastIndex(of: 10) else { continue }
+            for line in data[...nl].split(separator: 10) {
+                guard let record = Record(line, at: offset + UInt64(line.startIndex), codex: codex) else { continue }
+                if record.starts, turns.count >= limit {
+                    offset = record.position
+                    hasNewer = true
+                    return
+                }
+                consume(record)
+            }
+            offset += UInt64(nl + 1)
+            data = Data(data[(nl + 1)...])
+        }
     }
 
     private mutating func finishClaude() {
@@ -202,7 +250,11 @@ struct ReadingHistory {
             userEvents = false
             activity = nil
             let prompt = SecretRedactor.redactCredentialPatterns(record.prompt ?? "")
-            var turn = ReadingTurn(id: record.position, prompt: prompt, directory: row["cwd"] as? String ?? directory)
+            // The bridge keeps the first completion of a poll. History needs
+            // only the working directory across task boundaries.
+            if codex { rollout = CodexRollout(cwd: rollout.cwd) }
+            let cwd = rollout.cwd ?? row["cwd"] as? String ?? directory
+            var turn = ReadingTurn(id: record.position, prompt: prompt, directory: cwd)
             turn.notice = record.notice
             turns.append(turn)
         }
@@ -305,7 +357,7 @@ enum ReadingMode {
 final class ReadingFeed {
     private(set) var history: ReadingHistory
     private var busy = false
-    private var pending: (working: Bool, older: Bool)?
+    private var pending: (working: Bool, request: ReadingHistory.Request)?
     let candidates: [URL]
     private var resolved: URL?
     var activity: String? { history.activity }
@@ -315,9 +367,9 @@ final class ReadingFeed {
         history = ReadingHistory(codex: codex, directory: directory)
     }
 
-    func update(working: Bool, older: Bool, apply: @escaping (ReadingHistory) -> Void) {
+    func update(working: Bool, request: ReadingHistory.Request, apply: @escaping (ReadingHistory) -> Void) {
         guard !busy else {
-            pending = (working, older || pending?.older == true)
+            pending = (working, request == .stay ? pending?.request ?? request : request)
             return
         }
         busy = true
@@ -328,7 +380,7 @@ final class ReadingFeed {
             let result: ReadingHistory?
             do {
                 guard let file else { throw CocoaError(.fileNoSuchFile) }
-                try next.read(file, older: older, working: working)
+                try next.read(file, request: request, working: working)
                 result = next
             } catch {
                 result = nil
@@ -337,15 +389,23 @@ final class ReadingFeed {
                 guard let self else { return }
                 self.busy = false
                 self.resolved = result == nil ? nil : file
-                if let result {
-                    self.history = result
-                    if older || result.offset != previous.offset || result.turns.last?.revision != previous.turns.last?.revision {
-                        apply(result)
+                let pending = self.pending
+                self.pending = nil
+                // A poll finishing just as the user requests a page must not
+                // evict the row they are reading or clear the loading label.
+                let superseded = !previous.turns.isEmpty && (pending?.request.isPaging == true
+                    || (request.isPaging && pending?.request == .latest))
+                if !superseded {
+                    if let result { self.history = result }
+                    if request.isPaging || self.history.offset != previous.offset
+                        || self.history.turns.first?.id != previous.turns.first?.id
+                        || self.history.hasNewer != previous.hasNewer
+                        || self.history.turns.last?.revision != previous.turns.last?.revision {
+                        apply(self.history)
                     }
                 }
-                if let pending = self.pending {
-                    self.pending = nil
-                    self.update(working: pending.working, older: pending.older, apply: apply)
+                if let pending {
+                    self.update(working: pending.working, request: pending.request, apply: apply)
                 }
             }
         }

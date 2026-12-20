@@ -60,13 +60,18 @@ final class ConversationDrawerTests: XCTestCase {
         XCTAssertGreaterThan(clip.bounds.minY, oldY)
         XCTAssertEqual(clip.bounds.maxY, doc.frame.height, accuracy: 1)
         var requests = 0
-        drawer.onOlder = { requests += 1 }
+        drawer.onPage = { _ in requests += 1 }
         doc.scroll(NSPoint(x: 0, y: 8))
         NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: drawer.scroll)
         XCTAssertEqual(requests, 1)
+        let indicator = try XCTUnwrap(drawer.subviews.compactMap { $0 as? NSTextField }.first {
+            $0.stringValue == "Chargement…"
+        })
+        XCTAssertFalse(indicator.isHidden)
         let height = doc.frame.height
-        try history.read(url, older: true, working: false, pageSize: 5)
+        try history.read(url, request: .older, working: false, pageSize: 5)
         drawer.present(history)
+        XCTAssertTrue(indicator.isHidden)
         XCTAssertEqual(clip.bounds.minY, 8 + doc.frame.height - height, accuracy: 1)
         var turns = history.turns
         let y = clip.bounds.minY
@@ -75,6 +80,111 @@ final class ConversationDrawerTests: XCTestCase {
         XCTAssertEqual(clip.bounds.minY, y, accuracy: 1)
         drawer.followLatest()
         XCTAssertEqual(clip.bounds.maxY, doc.frame.height, accuracy: 1)
+    }
+
+    func testFollowingFeedTrimsHistoryAndRowsTogether() async throws {
+        let drawer = drawer()
+        let size = ReadingHistory.pageSize
+        let url = try fixture(count: size)
+        let source = ReadingFeed(candidates: [url], codex: false, directory: "/tmp")
+        drawer.attach(source)
+        func refresh(_ request: ReadingHistory.Request) async {
+            let loaded = expectation(description: "Applied conversation update")
+            source.update(working: false, request: request) { history in
+                drawer.present(history)
+                loaded.fulfill()
+            }
+            await fulfillment(of: [loaded], timeout: 5)
+        }
+        await refresh(.latest)
+        let retained = drawer.stack.arrangedSubviews[1]
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"type\":\"user\",\"message\":{\"content\":\"Next\"}}\n".utf8))
+        await refresh(drawer.refreshRequest)
+        XCTAssertEqual(source.history.turns.count, size)
+        XCTAssertEqual(source.history.turns.first?.prompt, "Question 2")
+        XCTAssertTrue(drawer.stack.arrangedSubviews.first === retained)
+        XCTAssertEqual(drawer.stack.arrangedSubviews.count, size)
+        let doc = try XCTUnwrap(drawer.scroll.documentView)
+        XCTAssertEqual(drawer.scroll.contentView.bounds.maxY, doc.frame.height, accuracy: 1)
+        doc.scroll(NSPoint(x: 0, y: 8))
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: drawer.scroll)
+        await refresh(.older)
+        XCTAssertEqual(source.history.turns.first?.prompt, "Question 1")
+        XCTAssertEqual(drawer.stack.arrangedSubviews.count, size + 1)
+        drawer.followLatest()
+        await refresh(drawer.refreshRequest)
+        XCTAssertEqual(source.history.turns.count, size)
+        XCTAssertEqual(drawer.stack.arrangedSubviews.count, size)
+    }
+
+    func testPagingAtCapacityPreservesVisibleTurnAndReturnsToLatest() throws {
+        let size = ReadingHistory.pageSize
+        let url = try fixture(count: 6 * size)
+        let drawer = drawer()
+        let reader = ReadingView(frame: drawer.frame)
+        for view in [drawer as ConversationView, reader] {
+            var history = ReadingHistory(codex: false, directory: "/tmp")
+            try history.read(url, working: false)
+            view.present(history)
+            let document = try XCTUnwrap(view.scroll.documentView)
+            let clip = view.scroll.contentView
+            var requests: [ReadingHistory.Request] = []
+            view.onPage = { requests.append($0) }
+            func scroll(to y: CGFloat) {
+                document.scroll(NSPoint(x: 0, y: y))
+                NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: view.scroll)
+            }
+            func page(_ request: ReadingHistory.Request) throws {
+                let older = request == .older
+                let rows = view.stack.arrangedSubviews
+                let row = try XCTUnwrap(older ? rows.first : rows.last)
+                scroll(to: older ? 7 : document.frame.height - clip.bounds.height - 7)
+                XCTAssertEqual(requests, [request])
+                requests.removeAll()
+                let top = row.convert(row.bounds, to: clip).minY - clip.bounds.minY
+                try history.read(url, request: request, working: false)
+                view.present(history)
+                XCTAssertTrue(view.stack.arrangedSubviews.contains(row))
+                XCTAssertEqual(row.convert(row.bounds, to: clip).minY - clip.bounds.minY, top, accuracy: 1)
+                XCTAssertLessThanOrEqual(view.stack.arrangedSubviews.count, 3 * size)
+            }
+            for _ in 1...5 { try page(.older) }
+            XCTAssertFalse(history.hasOlder)
+            for _ in 1...3 { try page(.newer) }
+            XCTAssertFalse(history.hasNewer)
+            scroll(to: document.frame.height - clip.bounds.height)
+            XCTAssertEqual(requests, [.latest])
+            try history.read(url, request: view.refreshRequest, working: false)
+            view.present(history)
+            XCTAssertEqual(view.stack.arrangedSubviews.count, size)
+            XCTAssertEqual(clip.bounds.maxY, document.frame.height, accuracy: 1)
+        }
+    }
+
+    func testEvictionReleasesRowAndCancelsMedia() throws {
+        let drawer = drawer()
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        _ = try ReplyFixtures.landscape(night: true, at: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        weak var removed: NSView?
+        weak var card: ReplyMediaView?
+        try autoreleasepool {
+            var turn = ReadingTurn(id: 1, prompt: "Draw", directory: image.deletingLastPathComponent().path)
+            turn.publish("![Night](\(image.lastPathComponent))")
+            let next = ReadingTurn(id: 2, prompt: "Next", directory: "/tmp")
+            drawer.display([turn, next], codex: false, hasOlder: false)
+            removed = drawer.stack.arrangedSubviews.first
+            card = drawer.cards.first
+            let task = try XCTUnwrap(card?.loading)
+            drawer.display([next], codex: false, hasOlder: true)
+            XCTAssertTrue(task.isCancelled)
+            XCTAssertTrue(drawer.cards.isEmpty)
+        }
+        XCTAssertNil(removed)
+        XCTAssertNil(card)
     }
 
     func testPreparedMediaFindsItsTurnEvenWithANewerPrompt() throws {
@@ -121,8 +231,8 @@ final class ConversationDrawerTests: XCTestCase {
         let source = ReadingFeed(candidates: [try fixture(count: 15)], codex: false, directory: "/tmp")
         let loaded = expectation(description: "Initial page and older page")
         loaded.expectedFulfillmentCount = 2
-        source.update(working: false, older: false) { _ in loaded.fulfill() }
-        source.update(working: false, older: true) { _ in loaded.fulfill() }
+        source.update(working: false, request: .latest) { _ in loaded.fulfill() }
+        source.update(working: false, request: .older) { _ in loaded.fulfill() }
         await fulfillment(of: [loaded], timeout: 5)
         drawer.attach(source)
         let reader = ReadingView(frame: drawer.frame)

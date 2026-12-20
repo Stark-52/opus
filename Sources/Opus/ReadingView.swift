@@ -48,17 +48,31 @@ final class ReadingScrollView: NSScrollView {
     }
 }
 
+final class ConversationStack: NSStackView {
+    var onLayout: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
+}
+
 class ConversationView: NSView {
     let scroll = ReadingScrollView()
     private let document = FlippedView()
-    let stack = NSStackView()
+    let stack = ConversationStack()
     private let empty = NSTextField(labelWithString: "La conversation apparaîtra ici")
     private var displayed: [(id: UInt64, revision: UUID, view: NSStackView)] = []
     private var following = true
     private var targetAnswer: UInt64?
     private var updating = false
     private var hasOlder = false
-    var onOlder: (() -> Void)?
+    private var hasNewer = false
+    private var anchor: (id: UInt64, inset: CGFloat)?
+    private let loading = NSTextField(labelWithString: "Chargement…")
+    private var paging = false
+    var onPage: ((ReadingHistory.Request) -> Void)?
+    var refreshRequest: ReadingHistory.Request { following ? .latest : .stay }
     var onPreview: ((URL) -> Void)?
     var cards: [ReplyMediaView] {
         displayed.flatMap { $0.view.arrangedSubviews.compactMap { $0 as? ReplyMediaView } }
@@ -82,7 +96,10 @@ class ConversationView: NSView {
         document.translatesAutoresizingMaskIntoConstraints = false
         stack.translatesAutoresizingMaskIntoConstraints = false
         empty.textColor = OpusTheme.cream(0.52)
-        for view in [scroll, empty] {
+        loading.textColor = OpusTheme.cream(0.55)
+        loading.font = .systemFont(ofSize: 11)
+        loading.isHidden = true
+        for view in [scroll, empty, loading] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -97,10 +114,14 @@ class ConversationView: NSView {
             stack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
             stack.topAnchor.constraint(equalTo: document.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
+            loading.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            loading.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 5),
             empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
         ])
         scroll.onScroll = { [weak self] in self?.scrolled() }
+        // The document's frame notification can precede the new row positions.
+        stack.onLayout = { [weak self] in self?.resized() }
         document.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(resized), name: NSView.frameDidChangeNotification, object: document)
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
@@ -110,6 +131,9 @@ class ConversationView: NSView {
 
     func followLatest() {
         following = true
+        anchor = nil
+        paging = false
+        loading.isHidden = true
         targetAnswer = nil
         layoutSubtreeIfNeeded()
         document.scroll(NSPoint(x: 0, y: bottom))
@@ -133,11 +157,12 @@ class ConversationView: NSView {
                 || firstRevision != source.history.turns.first?.revision else { return }
         if let feed, feed !== source { reset() }
         feed = source
+        if following && source.history.hasNewer { return }
         present(source.history)
     }
 
     func present(_ history: ReadingHistory) {
-        display(history.turns, codex: history.codex, hasOlder: history.hasOlder)
+        display(history.turns, codex: history.codex, hasOlder: history.hasOlder, hasNewer: history.hasNewer)
     }
 
     func stopMedia() {
@@ -148,7 +173,14 @@ class ConversationView: NSView {
     private var bottom: CGFloat { max(0, document.frame.height - scroll.contentView.bounds.height) }
 
     @objc private func resized() {
-        guard !updating, following else { return }
+        guard !updating else { return }
+        if !following {
+            if let anchor, let row = displayed.first(where: { $0.id == anchor.id })?.view {
+                let top = row.convert(row.bounds, to: document).minY
+                document.scroll(NSPoint(x: 0, y: top + anchor.inset))
+            }
+            return
+        }
         var y = bottom
         if let targetAnswer, let row = displayed.first(where: { $0.id == targetAnswer })?.view {
             let end = row.convert(row.bounds, to: document).maxY
@@ -161,14 +193,37 @@ class ConversationView: NSView {
         guard !updating else { return }
         let y = scroll.contentView.bounds.minY
         targetAnswer = nil
-        following = bottom - y < 24
-        if hasOlder && y < 48 {
-            hasOlder = false
-            onOlder?()
+        let nearTop = hasOlder && y < 48
+        following = !nearTop && !hasNewer && bottom - y < 24
+        anchor = nil
+        if following {
+            if displayed.count > ReadingHistory.pageSize || paging {
+                loading.isHidden = true
+                paging = false
+                onPage?(.latest)
+            }
+            return
+        }
+        // A thumbnail can change height after the page has been inserted.
+        // Keep the offset inside the visible turn until the next user scroll.
+        if let item = displayed.first(where: { $0.view.convert($0.view.bounds, to: document).maxY > y }) {
+            anchor = (item.id, y - item.view.convert(item.view.bounds, to: document).minY)
+        }
+        guard !paging, let onPage else { return }
+        if nearTop {
+            paging = true
+            loading.isHidden = false
+            onPage(.older)
+        } else if hasNewer && bottom - y < 48 {
+            paging = true
+            onPage(.newer)
         }
     }
 
-    func display(_ turns: [ReadingTurn], codex: Bool, hasOlder: Bool) {
+    func display(_ turns: [ReadingTurn], codex: Bool, hasOlder: Bool, hasNewer: Bool = false) {
+        paging = false
+        loading.isHidden = true
+        self.hasNewer = hasNewer
         self.hasOlder = hasOlder
         guard displayed.count != turns.count || zip(displayed, turns).contains(where: {
             $0.id != $1.id || $0.revision != $1.revision
@@ -177,17 +232,22 @@ class ConversationView: NSView {
             self.targetAnswer = nil
         }
         updating = true
-        let y = scroll.contentView.bounds.minY
-        let anchor = displayed.first?.view
-        let originalTop = anchor?.convert(NSPoint.zero, to: document).y ?? 0
-        if displayed.isEmpty || turns.isEmpty { following = true }
+        if displayed.isEmpty || turns.isEmpty {
+            following = true
+            anchor = nil
+        }
         let previous = Dictionary(uniqueKeysWithValues: displayed.map { ($0.id, $0) })
-        let kept = Set(turns.map(\.id))
-        for item in displayed where !kept.contains(item.id) { item.view.removeFromSuperview() }
+        let kept = Dictionary(uniqueKeysWithValues: turns.map { ($0.id, $0.revision) })
+        for item in displayed where kept[item.id] != item.revision {
+            for case let card as ReplyMediaView in item.view.arrangedSubviews {
+                card.loading?.cancel()
+                card.stop()
+            }
+            item.view.removeFromSuperview()
+        }
         empty.isHidden = !turns.isEmpty
         displayed = turns.enumerated().map { index, turn in
             if let item = previous[turn.id], item.revision == turn.revision { return item }
-            previous[turn.id]?.view.removeFromSuperview()
             let row = turnView(turn, codex: codex)
             stack.insertArrangedSubview(row, at: index)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -195,13 +255,7 @@ class ConversationView: NSView {
         }
         layoutSubtreeIfNeeded()
         updating = false
-        var target = y
-        if let anchor, anchor.superview != nil, anchor !== displayed.first?.view, displayed.last?.id != ReadingTurn.previewID {
-            following = false
-            target += anchor.convert(NSPoint.zero, to: document).y - originalTop
-        }
-        if following { resized() }
-        else { document.scroll(NSPoint(x: 0, y: target)) }
+        resized()
     }
 
     private func turnView(_ turn: ReadingTurn, codex: Bool) -> NSStackView {

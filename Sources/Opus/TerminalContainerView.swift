@@ -298,7 +298,7 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
             drawer.bottomAnchor.constraint(equalTo: area.bottomAnchor)
         ])
         bindPreview(to: drawer)
-        drawer.onOlder = { [weak self] in self?.refreshReplyDrawer(older: true) }
+        drawer.onPage = { [weak self] in self?.refreshReplyDrawer(request: $0) }
         replyDrawer = drawer
 
         // Artifacts drawer (Task 8), second occupant of the dock, built
@@ -796,10 +796,10 @@ final class TerminalContainerView: NSView, TerminalViewDelegate {
         }
     }
 
-    private func refreshReplyDrawer(older: Bool = false) {
+    private func refreshReplyDrawer(request: ReadingHistory.Request? = nil) {
         guard reader == nil, drawerDock?.occupant == .reply || swipeTarget == .reply else { return }
         guard let pane = activePane else { replyDrawer.reset(); return }
-        refreshHistory(for: pane, in: replyDrawer, older: older)
+        refreshHistory(for: pane, in: replyDrawer, request: request)
     }
 
     private var codexExtractors: [String: CodexArtifactExtractor] = [:]
@@ -3107,7 +3107,7 @@ extension TerminalContainerView {
         view.prompt.setSelectedRange(NSRange(location: (pane.readingDraft as NSString).length, length: 0))
         view.prompt.attach = { [weak self] input in self?.receive(input) }
         view.onSubmit = { [weak self] in self?.submitReadingPrompt() }
-        view.onOlder = { [weak self] in self?.readConversation(older: true) }
+        view.onPage = { [weak self] in self?.readConversation(request: $0) }
         bindPreview(to: view)
         drawerDock?.show(.none)
         focusInput()
@@ -3150,7 +3150,7 @@ extension TerminalContainerView {
                       inserted: pane.insertedInTerminal)
     }
 
-    private func readConversation(older: Bool = false) {
+    private func readConversation(request: ReadingHistory.Request? = nil) {
         guard let reader, let pane = readingPane, let window, window.isVisible,
               window.occlusionState.contains(.visible), activePane === pane else { return }
         let screen = pane.terminal.terminalContentSnapshot(region: .history(maximumScrollbackRows: 0))
@@ -3160,10 +3160,10 @@ extension TerminalContainerView {
         }
         updateReadingStatus()
         guard self.reader === reader else { return }
-        refreshHistory(for: pane, in: reader, older: older)
+        refreshHistory(for: pane, in: reader, request: request)
     }
 
-    private func refreshHistory(for pane: TabPane, in view: ConversationView, older: Bool) {
+    private func refreshHistory(for pane: TabPane, in view: ConversationView, request: ReadingHistory.Request?) {
         let codex = pane.isCodex
         let candidates: [URL]
         if codex, let file = pane.wrapper?.codexMonitor?.file {
@@ -3182,7 +3182,7 @@ extension TerminalContainerView {
         }
         guard let feed = pane.readingFeed else { return }
         view.attach(feed)
-        feed.update(working: paneActivity(pane) == .working, older: older) { [weak self, weak pane, weak feed] history in
+        feed.update(working: paneActivity(pane) == .working, request: request ?? view.refreshRequest) { [weak self, weak pane, weak feed] history in
             guard let self, let pane, let feed, pane === self.activePane, pane.readingFeed === feed else { return }
             // The user can swap views while an older page is being read.
             if let reader = self.reader, reader.feed === feed {
